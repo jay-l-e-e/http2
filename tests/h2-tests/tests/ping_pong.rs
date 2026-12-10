@@ -135,6 +135,45 @@ async fn user_ping_pong() {
 }
 
 #[tokio::test]
+async fn user_ping_pong_with_payload() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(frames::ping(1u64.to_be_bytes())).await;
+        srv.send_frame(frames::ping(1u64.to_be_bytes()).pong())
+            .await;
+        srv.recv_frame(frames::ping(2u64.to_be_bytes())).await;
+        srv.send_frame(frames::ping(2u64.to_be_bytes()).pong())
+            .await;
+        srv.recv_frame(frames::go_away(0)).await;
+        srv.recv_eof().await;
+    };
+
+    let client = async move {
+        let (client, mut conn) = client::handshake(io).await.expect("client handshake");
+        conn.drive(util::yield_once()).await;
+        let mut ping_pong = client::Connection::ping_pong(&mut conn).expect("taking ping_pong");
+
+        for id in [1u64, 2] {
+            ping_pong
+                .send_ping(Ping::new(id.to_be_bytes()))
+                .expect("send ping");
+            conn.drive(futures::future::poll_fn(|cx| ping_pong.poll_pong(cx)))
+                .await
+                .unwrap();
+        }
+
+        drop(client);
+        conn.await.expect("client");
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
 async fn user_notifies_when_connection_closes() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();

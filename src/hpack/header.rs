@@ -185,27 +185,6 @@ impl Header {
             _ => false,
         }
     }
-
-    pub fn skip_value_index(&self) -> bool {
-        use http::header;
-
-        match *self {
-            Header::Field { ref name, .. } => matches!(
-                *name,
-                header::AGE
-                    | header::AUTHORIZATION
-                    | header::CONTENT_LENGTH
-                    | header::ETAG
-                    | header::IF_MODIFIED_SINCE
-                    | header::IF_NONE_MATCH
-                    | header::LOCATION
-                    | header::COOKIE
-                    | header::SET_COOKIE
-            ),
-            Header::Path(..) => true,
-            _ => false,
-        }
-    }
 }
 
 // Mostly for tests

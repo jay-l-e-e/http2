@@ -246,6 +246,7 @@ where
         use super::stream::ContentLength;
 
         let protocol = request.extensions_mut().remove::<Protocol>();
+        let stream_dependency = request.extensions_mut().remove::<StreamDependency>();
 
         // Clear before taking lock, incase extensions contain a StreamRef.
         request.extensions_mut().clear();
@@ -312,7 +313,7 @@ where
             protocol,
             end_of_stream,
             me.headers_pseudo_order.clone(),
-            me.headers_stream_dependency,
+            stream_dependency.or(me.headers_stream_dependency),
         )?;
 
         let mut stream = me.store.insert(stream.id, stream);

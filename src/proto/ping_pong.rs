@@ -6,7 +6,7 @@ use crate::tracing;
 use atomic_waker::AtomicWaker;
 use bytes::Buf;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::AsyncWrite;
@@ -28,6 +28,7 @@ struct UserPingsRx(Arc<UserPingsInner>);
 #[derive(Debug)]
 struct UserPingsInner {
     state: AtomicUsize,
+    payload: AtomicU64,
     /// Task to wake up the main `Connection`.
     ping_task: AtomicWaker,
     /// Task to wake up `share::PingPong::poll_pong`.
@@ -78,6 +79,7 @@ impl PingPong {
 
         let user_pings = Arc::new(UserPingsInner {
             state: AtomicUsize::new(USER_STATE_EMPTY),
+            payload: AtomicU64::new(u64::from_ne_bytes(Ping::USER)),
             ping_task: AtomicWaker::new(),
             pong_task: AtomicWaker::new(),
         });
@@ -117,7 +119,7 @@ impl PingPong {
             }
 
             if let Some(ref users) = self.user_pings {
-                if ping.payload() == &Ping::USER && users.receive_pong() {
+                if ping.payload() == &users.0.payload() && users.receive_pong() {
                     tracing::trace!("recv PING USER ack");
                     return ReceivedPing::Unknown;
                 }
@@ -184,7 +186,7 @@ impl PingPong {
                     return Poll::Pending;
                 }
 
-                dst.buffer(Ping::new(Ping::USER).into())
+                dst.buffer(Ping::new(users.0.payload()).into())
                     .expect("invalid ping frame");
                 users
                     .0
@@ -208,7 +210,13 @@ impl ReceivedPing {
 // ===== impl UserPings =====
 
 impl UserPings {
-    pub(crate) fn send_ping(&self) -> Result<(), Option<proto::Error>> {
+    pub(crate) fn send_ping(&self, payload: PingPayload) -> Result<(), Option<proto::Error>> {
+        if self.0.state.load(Ordering::Acquire) == USER_STATE_EMPTY {
+            self.0
+                .payload
+                .store(u64::from_ne_bytes(payload), Ordering::Release);
+        }
+
         let prev = self
             .0
             .state
@@ -253,6 +261,12 @@ impl UserPings {
             USER_STATE_CLOSED => Poll::Ready(Err(broken_pipe().into())),
             _ => Poll::Pending,
         }
+    }
+}
+
+impl UserPingsInner {
+    fn payload(&self) -> PingPayload {
+        self.payload.load(Ordering::Acquire).to_ne_bytes()
     }
 }
 

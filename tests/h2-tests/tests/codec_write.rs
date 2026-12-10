@@ -85,7 +85,7 @@ async fn client_settings_header_table_size() {
         // - Sends 0x20 about size change
         // - Sends :authority as literal instead of indexed
         .write(&[
-            0, 0, 0x11, 1, 5, 0, 0, 0, 3, 0x20, 0x82, 0x87, 0x1, 0x8B, 0x9D, 0x29, 0xAC, 0x4B,
+            0, 0, 0x11, 1, 5, 0, 0, 0, 3, 0x20, 0x82, 0x87, 0x41, 0x8B, 0x9D, 0x29, 0xAC, 0x4B,
             0x8F, 0xA8, 0xE9, 0x19, 0x97, 0x21, 0xE9, 0x84,
         ])
         .read(&[0, 0, 1, 1, 5, 0, 0, 0, 3, 137])
@@ -98,6 +98,45 @@ async fn client_settings_header_table_size() {
 
     let req2 = client.get("https://http2.akamai.com");
     conn.drive(req2).await.expect("req1");
+}
+
+#[tokio::test]
+async fn client_request_stream_dependency_overrides_connection_default() {
+    h2_support::trace_init!();
+
+    let io = mock_io::Builder::new()
+        .handshake()
+        .write(&[
+            0, 0, 0x15, 1, 0x25, 0, 0, 0, 1, 0x80, 0, 0, 0, 0xFF, 0x82, 0x87, 0x41, 0x8B, 0x9D,
+            0x29, 0xAC, 0x4B, 0x8F, 0xA8, 0xE9, 0x19, 0x97, 0x21, 0xE9, 0x84,
+        ])
+        .write(frames::SETTINGS_ACK)
+        .read(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 137])
+        .write(&[
+            0, 0, 9, 1, 0x25, 0, 0, 0, 3, 0x80, 0, 0, 0, 219, 0x82, 0x87, 0xBE, 0x84,
+        ])
+        .read(&[0, 0, 1, 1, 5, 0, 0, 0, 3, 137])
+        .build();
+
+    let (mut client, mut conn) = client::Builder::new()
+        .headers_stream_dependency(frame::StreamDependency::new(StreamId::zero(), 255, true))
+        .handshake::<_, Bytes>(io)
+        .await
+        .expect("handshake");
+
+    let req1 = client.get("https://http2.akamai.com");
+    conn.drive(req1).await.expect("req1");
+
+    let mut request = Request::builder()
+        .uri("https://http2.akamai.com")
+        .body(())
+        .expect("valid uri");
+    request
+        .extensions_mut()
+        .insert(frame::StreamDependency::new(StreamId::zero(), 219, true));
+
+    let (req2, _) = client.send_request(request, true).expect("send_request");
+    conn.drive(req2).await.expect("req2");
 }
 
 #[tokio::test]
@@ -127,7 +166,7 @@ async fn server_settings_header_table_size() {
         ])
         // Read response
         //.write(&[0, 0, 6, 1, 5, 0, 0, 0, 1, 136, 64, 129, 31, 129, 143])
-        .write(&[0, 0, 7, 1, 5, 0, 0, 0, 1, 32, 136, 0, 129, 31, 129, 143])
+        .write(&[0, 0, 7, 1, 5, 0, 0, 0, 1, 32, 136, 64, 1, 97, 1, 98])
         .build();
 
     let mut srv = server::handshake(io).await.expect("handshake");

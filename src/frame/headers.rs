@@ -1214,14 +1214,13 @@ mod test {
         world.extend_from_slice(&dst[9..12]);
         assert_eq!("world", huff_decode(&world));
 
-        assert_eq!(24, dst.len());
-        assert_eq!([0, 0, 15, 9, 4, 0, 0, 0, 0], &dst[0..9]);
+        assert_eq!(22, dst.len());
+        assert_eq!([0, 0, 13, 9, 4, 0, 0, 0, 0], &dst[0..9]);
 
-        // // Next is not indexed
-        assert_eq!(&[15, 47, 0x80 | 3], &dst[12..15]);
-        assert_eq!("zomg", huff_decode(&dst[15..18]));
-        assert_eq!(&[15, 47, 0x80 | 3], &dst[18..21]);
-        assert_eq!("sup", huff_decode(&dst[21..]));
+        assert_eq!(&[0x40 | 62, 0x80 | 3], &dst[12..14]);
+        assert_eq!("zomg", huff_decode(&dst[14..17]));
+        assert_eq!(&[0x40 | 62, 3], &dst[17..19]);
+        assert_eq!(b"sup", &dst[19..]);
     }
 
     fn huff_decode(src: &[u8]) -> BytesMut {

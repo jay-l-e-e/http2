@@ -1,3 +1,4 @@
+use crate::hpack::encoder::crumble_cookie;
 use crate::hpack::{Decoder, Encoder, Header};
 
 use bytes::BytesMut;
@@ -99,26 +100,41 @@ fn test_story(story: Value) {
                 decoder.queue_size_update(size);
             }
 
-            let mut input: Vec<_> = case
+            let input: Vec<Header> = case
                 .expect
                 .iter()
                 .map(|(name, value)| {
-                    Header::new(name.clone().into(), value.clone().into())
-                        .unwrap()
-                        .into()
+                    Header::new(name.clone().into(), value.clone().into()).unwrap()
                 })
                 .collect();
 
-            encoder.encode(input.clone(), &mut buf);
+            let mut expect: Vec<Header> = input
+                .iter()
+                .cloned()
+                .flat_map(|header| match header {
+                    Header::Field { name, value } if name == http::header::COOKIE => {
+                        crumble_cookie(&value)
+                            .into_iter()
+                            .map(|crumb| Header::Field {
+                                name: name.clone(),
+                                value: crumb,
+                            })
+                            .collect()
+                    }
+                    header => vec![header],
+                })
+                .collect();
+
+            encoder.encode(input.into_iter().map(Header::into), &mut buf);
 
             decoder
                 .decode(&mut Cursor::new(&mut buf), |e| {
-                    assert_eq!(e, input.remove(0).reify().unwrap());
+                    assert_eq!(e, expect.remove(0));
                     ControlFlow::Continue(())
                 })
                 .unwrap();
 
-            assert_eq!(0, input.len());
+            assert_eq!(0, expect.len());
         }
     }
 }

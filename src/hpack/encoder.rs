@@ -3,7 +3,7 @@ use super::{huffman, Header};
 use crate::tracing;
 
 use bytes::{BufMut, BytesMut};
-use http::header::{HeaderName, HeaderValue};
+use http::header::{self, HeaderName, HeaderValue};
 
 #[derive(Debug)]
 pub struct Encoder {
@@ -16,6 +16,12 @@ enum SizeUpdate {
     One(usize),
     Two(usize, usize), // min, max
 }
+
+const COOKIE_CRUMB_SEPARATOR: u8 = b';';
+
+const COOKIE_CRUMB_SPACE: u8 = b' ';
+
+const COOKIE_TRIMMED_BYTES: &[u8] = b" \t";
 
 impl Encoder {
     pub fn new(max_size: usize, capacity: usize) -> Encoder {
@@ -67,31 +73,36 @@ impl Encoder {
 
         self.encode_size_updates(dst);
 
-        let mut last_index = None;
+        let mut last_name: Option<HeaderName> = None;
 
         for header in headers {
-            match header.reify() {
-                // The header has an associated name. In which case, try to
-                // index it in the table.
-                Ok(header) => {
-                    let index = self.table.index(header);
-                    self.encode_header(&index, dst);
+            let header = match header.reify() {
+                Ok(header) => header,
+                Err(value) => Header::Field {
+                    name: last_name.clone().unwrap_or_else(|| {
+                        panic!("encoding header without name, but no previous name to use");
+                    }),
+                    value,
+                },
+            };
 
-                    last_index = Some(index);
+            if let Header::Field { ref name, .. } = header {
+                last_name = Some(name.clone());
+            }
+
+            match header {
+                Header::Field { name, value } if name == header::COOKIE => {
+                    for crumb in crumble_cookie(&value) {
+                        self.encode_header(
+                            Header::Field {
+                                name: name.clone(),
+                                value: crumb,
+                            },
+                            dst,
+                        );
+                    }
                 }
-                // The header does not have an associated name. This means that
-                // the name is the same as the previously yielded header. In
-                // which case, we skip table lookup and just use the same index
-                // as the previous entry.
-                Err(value) => {
-                    self.encode_header_without_name(
-                        last_index.as_ref().unwrap_or_else(|| {
-                            panic!("encoding header without name, but no previous index to use for name");
-                        }),
-                        &value,
-                        dst,
-                    );
-                }
+                header => self.encode_header(header, dst),
             }
         }
     }
@@ -112,73 +123,26 @@ impl Encoder {
         }
     }
 
-    fn encode_header(&mut self, index: &Index, dst: &mut BytesMut) {
-        match *index {
-            Index::Indexed(idx, _) => {
-                encode_int(idx, 7, 0x80, dst);
-            }
-            Index::Name(idx, _) => {
-                let header = self.table.resolve(index);
+    fn encode_header(&mut self, header: Header, dst: &mut BytesMut) {
+        let index = self.table.find(&header);
 
-                encode_not_indexed(idx, header.value_slice(), header.is_sensitive(), dst);
-            }
-            Index::Inserted(_) => {
-                let header = self.table.resolve(index);
-
-                assert!(!header.is_sensitive());
-
-                dst.put_u8(0b0100_0000);
-
-                encode_str(header.name().as_slice(), dst);
-                encode_str(header.value_slice(), dst);
-            }
-            Index::InsertedValue(idx, _) => {
-                let header = self.table.resolve(index);
-
-                assert!(!header.is_sensitive());
-
-                encode_int(idx, 6, 0b0100_0000, dst);
-                encode_str(header.value_slice(), dst);
-            }
-            Index::NotIndexed(_) => {
-                let header = self.table.resolve(index);
-
-                encode_not_indexed2(
-                    header.name().as_slice(),
-                    header.value_slice(),
-                    header.is_sensitive(),
-                    dst,
-                );
-            }
+        if let Index::Indexed(index) = index {
+            encode_int(index, 7, 0x80, dst);
+            return;
         }
-    }
 
-    fn encode_header_without_name(
-        &mut self,
-        last: &Index,
-        value: &HeaderValue,
-        dst: &mut BytesMut,
-    ) {
-        match *last {
-            Index::Indexed(..)
-            | Index::Name(..)
-            | Index::Inserted(..)
-            | Index::InsertedValue(..) => {
-                let idx = self.table.resolve_idx(last);
-
-                encode_not_indexed(idx, value.as_ref(), value.is_sensitive(), dst);
-            }
-            Index::NotIndexed(_) => {
-                let last = self.table.resolve(last);
-
-                encode_not_indexed2(
-                    last.name().as_slice(),
-                    value.as_ref(),
-                    value.is_sensitive(),
-                    dst,
-                );
-            }
+        if header.is_sensitive() {
+            encode_literal(&header, index, 4, 0b0001_0000, dst);
+            return;
         }
+
+        if check_indexed(&header) {
+            encode_literal(&header, index, 6, 0b0100_0000, dst);
+            self.table.insert(header);
+            return;
+        }
+
+        encode_literal(&header, index, 4, 0, dst);
     }
 }
 
@@ -188,75 +152,76 @@ impl Default for Encoder {
     }
 }
 
+fn check_indexed(header: &Header) -> bool {
+    matches!(header, Header::Field { .. } | Header::Authority(..))
+}
+
+fn trim_cookie(value: &[u8]) -> &[u8] {
+    let start = value
+        .iter()
+        .position(|byte| !COOKIE_TRIMMED_BYTES.contains(byte))
+        .unwrap_or(value.len());
+    let end = value
+        .iter()
+        .rposition(|byte| !COOKIE_TRIMMED_BYTES.contains(byte))
+        .map_or(start, |position| position + 1);
+
+    &value[start..end]
+}
+
+pub(super) fn crumble_cookie(value: &HeaderValue) -> Vec<HeaderValue> {
+    let cookie = trim_cookie(value.as_bytes());
+    let crumbs = cookie
+        .split(|byte| *byte == COOKIE_CRUMB_SEPARATOR)
+        .enumerate()
+        .map(|(position, crumb)| match crumb.first() {
+            Some(&COOKIE_CRUMB_SPACE) if position > 0 => &crumb[1..],
+            _ => crumb,
+        })
+        .map(|crumb| {
+            HeaderValue::from_bytes(crumb).map(|mut crumb| {
+                crumb.set_sensitive(value.is_sensitive());
+                crumb
+            })
+        })
+        .collect::<Result<Vec<HeaderValue>, _>>();
+
+    crumbs.unwrap_or_else(|_| vec![value.clone()])
+}
+
 fn encode_size_update(val: usize, dst: &mut BytesMut) {
     encode_int(val, 5, 0b0010_0000, dst)
 }
 
-fn encode_not_indexed(name: usize, value: &[u8], sensitive: bool, dst: &mut BytesMut) {
-    if sensitive {
-        encode_int(name, 4, 0b10000, dst);
-    } else {
-        encode_int(name, 4, 0, dst);
+fn encode_literal(
+    header: &Header,
+    index: Index,
+    prefix_bits: usize,
+    first_byte: u8,
+    dst: &mut BytesMut,
+) {
+    match index {
+        Index::Name(index) => encode_int(index, prefix_bits, first_byte, dst),
+        Index::Indexed(_) | Index::NotIndexed => {
+            dst.put_u8(first_byte);
+            encode_str(header.name().as_slice(), dst);
+        }
     }
 
-    encode_str(value, dst);
-}
-
-fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, dst: &mut BytesMut) {
-    if sensitive {
-        dst.put_u8(0b10000);
-    } else {
-        dst.put_u8(0);
-    }
-
-    encode_str(name, dst);
-    encode_str(value, dst);
+    encode_str(header.value_slice(), dst);
 }
 
 fn encode_str(val: &[u8], dst: &mut BytesMut) {
-    if !val.is_empty() {
-        let idx = position(dst);
+    let mut huffman_encoded = BytesMut::with_capacity(val.len());
 
-        // Push a placeholder byte for the length header
-        dst.put_u8(0);
+    huffman::encode(val, &mut huffman_encoded);
 
-        // Encode with huffman
-        huffman::encode(val, dst);
-
-        let huff_len = position(dst) - (idx + 1);
-
-        if encode_int_one_byte(huff_len, 7) {
-            // Write the string head
-            dst[idx] = 0x80 | huff_len as u8;
-        } else {
-            // Write the head to a placeholder
-            const PLACEHOLDER_LEN: usize = 8;
-            let mut buf = [0u8; PLACEHOLDER_LEN];
-
-            let head_len = {
-                let mut head_dst = &mut buf[..];
-                encode_int(huff_len, 7, 0x80, &mut head_dst);
-                PLACEHOLDER_LEN - head_dst.remaining_mut()
-            };
-
-            // This is just done to reserve space in the destination
-            dst.put_slice(&buf[1..head_len]);
-
-            // Shift the header forward
-            for i in 0..huff_len {
-                let src_i = idx + 1 + (huff_len - (i + 1));
-                let dst_i = idx + head_len + (huff_len - (i + 1));
-                dst[dst_i] = dst[src_i];
-            }
-
-            // Copy in the head
-            for i in 0..head_len {
-                dst[idx + i] = buf[i];
-            }
-        }
+    if huffman_encoded.len() < val.len() {
+        encode_int(huffman_encoded.len(), 7, 0x80, dst);
+        dst.put_slice(&huffman_encoded);
     } else {
-        // Write an empty string
-        dst.put_u8(0);
+        encode_int(val.len(), 7, 0, dst);
+        dst.put_slice(val);
     }
 }
 
@@ -267,12 +232,12 @@ fn encode_int<B: BufMut>(
     first_byte: u8,     // The base upon which to start encoding the int
     dst: &mut B,
 ) {
-    if encode_int_one_byte(value, prefix_bits) {
+    let low = (1 << prefix_bits) - 1;
+
+    if value < low {
         dst.put_u8(first_byte | value as u8);
         return;
     }
-
-    let low = (1 << prefix_bits) - 1;
 
     value -= low;
 
@@ -287,18 +252,10 @@ fn encode_int<B: BufMut>(
     dst.put_u8(value as u8);
 }
 
-/// Returns true if the in the int can be fully encoded in the first byte.
-fn encode_int_one_byte(value: usize, prefix_bits: usize) -> bool {
-    value < (1 << prefix_bits) - 1
-}
-
-fn position(buf: &BytesMut) -> usize {
-    buf.len()
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::hpack::BytesStr;
     use http::*;
 
     #[test]
@@ -318,20 +275,41 @@ mod test {
     }
 
     #[test]
-    fn test_encode_method_patch() {
+    fn test_encode_method_patch_is_never_indexed() {
         let mut encoder = Encoder::default();
         let res = encode(&mut encoder, vec![method("PATCH")]);
 
-        assert_eq!(res[0], 0b01000000 | 2); // Incremental indexing w/ name pulled from table
-        assert_eq!(res[1], 0x80 | 5); // header value w/ huffman coding
+        assert_eq!(&[2, 5], &res[..2]);
+        assert_eq!(b"PATCH", &res[2..]);
+        assert_eq!(encoder.table.len(), 0);
 
-        assert_eq!("PATCH", huff_decode(&res[2..7]));
-        assert_eq!(encoder.table.len(), 1);
+        let repeated = encode(&mut encoder, vec![method("PATCH")]);
 
-        let res = encode(&mut encoder, vec![method("PATCH")]);
+        assert_eq!(res, repeated);
+    }
 
-        assert_eq!(1 << 7 | 62, res[0]);
-        assert_eq!(1, res.len());
+    #[test]
+    fn test_authority_is_indexed() {
+        let mut encoder = Encoder::default();
+        let res = encode(&mut encoder, vec![authority("example.com")]);
+
+        assert_eq!(&[0x40 | 1, 0x80 | 8], &res[..2]);
+        assert_eq!("example.com", huff_decode(&res[2..]));
+        assert_eq!(1, encoder.table.len());
+
+        let res = encode(&mut encoder, vec![authority("example.com")]);
+        assert_eq!([0x80 | 62], *res);
+    }
+
+    #[test]
+    fn test_path_is_never_indexed() {
+        let mut encoder = Encoder::default();
+        let res = encode(&mut encoder, vec![path("/")]);
+        assert_eq!([0x80 | 4], *res);
+
+        let res = encode(&mut encoder, vec![path("/a")]);
+        assert_eq!([4, 2, b'/', b'a'], *res);
+        assert_eq!(0, encoder.table.len());
     }
 
     #[test]
@@ -344,11 +322,9 @@ mod test {
 
         assert_eq!("foo", huff_decode(&res[2..4]));
 
-        // Same name, new value should still use incremental
         let res = encode(&mut encoder, vec![header("content-language", "bar")]);
-        assert_eq!(res[0], 0b01000000 | 27); // Indexed name
-        assert_eq!(res[1], 0x80 | 3); // header value w/ huffman coding
-        assert_eq!("bar", huff_decode(&res[2..5]));
+        assert_eq!([0b01000000 | 27, 3, b'b', b'a', b'r'], *res);
+        assert_eq!(2, encoder.table.len());
     }
 
     #[test]
@@ -423,16 +399,21 @@ mod test {
     }
 
     #[test]
-    fn test_large_headers_are_not_indexed() {
+    fn test_oversize_header_empties_table() {
         let mut encoder = Encoder::new(128, 0);
-        let key = "hello-world-hello-world-HELLO-zzz";
+        let _ = encode(&mut encoder, vec![header("foo", "bar")]);
+        assert_eq!(1, encoder.table.len());
 
-        let res = encode(&mut encoder, vec![header(key, key)]);
+        let value = "z".repeat(100);
+        let res = encode(&mut encoder, vec![header("x-large", &value)]);
 
-        assert_eq!(&[0, 0x80 | 25], &res[..2]);
-
+        assert_eq!(0b01000000, res[0]);
         assert_eq!(0, encoder.table.len());
         assert_eq!(0, encoder.table.size());
+
+        let res = encode(&mut encoder, vec![header("foo", "bar")]);
+        assert_eq!(0b01000000, res[0]);
+        assert_eq!(1, encoder.table.len());
     }
 
     #[test]
@@ -457,6 +438,7 @@ mod test {
         assert_eq!("my-password", huff_decode(&res[2..10]));
         assert_eq!(0x80 | 4, res[10]);
         assert_eq!("12345", huff_decode(&res[11..]));
+        assert_eq!(0, encoder.table.len());
 
         // Now, try to encode a sensitive header w/ a name in the static table
         let name = "authorization".parse().unwrap();
@@ -496,16 +478,60 @@ mod test {
         assert_eq!(&[0b11111, 47], &res[..2]);
         assert_eq!(0x80 | 4, res[2]);
         assert_eq!("12345", huff_decode(&res[3..]));
+        assert_eq!(1, encoder.table.len());
     }
 
     #[test]
-    fn test_content_length_value_not_indexed() {
+    fn test_content_length_value_is_indexed() {
         let mut encoder = Encoder::default();
         let res = encode(&mut encoder, vec![header("content-length", "1234")]);
 
-        assert_eq!(&[15, 13, 0x80 | 3], &res[0..3]);
-        assert_eq!("1234", huff_decode(&res[3..]));
-        assert_eq!(6, res.len());
+        assert_eq!(&[0x40 | 28, 0x80 | 3], &res[0..2]);
+        assert_eq!("1234", huff_decode(&res[2..]));
+        assert_eq!(5, res.len());
+
+        let res = encode(&mut encoder, vec![header("content-length", "1234")]);
+        assert_eq!([0x80 | 62], *res);
+    }
+
+    #[test]
+    fn test_cookie_crumbs_are_indexed_separately() {
+        let mut encoder = Encoder::default();
+        let res = encode(&mut encoder, vec![header("cookie", "a=1; b=2")]);
+
+        assert_eq!(&[0x40 | 32, 0x80 | 2], &res[0..2]);
+        assert_eq!("a=1", huff_decode(&res[2..4]));
+        assert_eq!(&[0x40 | 32, 3, b'b', b'=', b'2'], &res[4..]);
+        assert_eq!(2, encoder.table.len());
+
+        let res = encode(&mut encoder, vec![header("cookie", "a=1; b=2")]);
+        assert_eq!([0x80 | 63, 0x80 | 62], *res);
+    }
+
+    #[test]
+    fn test_cookie_crumbs_follow_chrome_splitting() {
+        let crumbs = crumble_cookie(&HeaderValue::from_static(" \ta=1;b=2;  c=3; \t"));
+        let crumbs = crumbs
+            .iter()
+            .map(|crumb| crumb.as_bytes())
+            .collect::<Vec<&[u8]>>();
+
+        assert_eq!(vec![&b"a=1"[..], b"b=2", b" c=3", b""], crumbs);
+
+        let crumbs = crumble_cookie(&HeaderValue::from_static(" "));
+
+        assert_eq!(vec![HeaderValue::from_static("")], crumbs);
+    }
+
+    #[test]
+    fn test_sensitive_cookie_crumbs_stay_sensitive() {
+        let mut value = HeaderValue::from_static("a=1; b=2");
+        value.set_sensitive(true);
+
+        let crumbs = crumble_cookie(&value);
+
+        assert_eq!(2, crumbs.len());
+        assert!(crumbs.iter().all(HeaderValue::is_sensitive));
     }
 
     #[test]
@@ -518,9 +544,7 @@ mod test {
 
         // Encode second one
         let res = encode(&mut encoder, vec![header(name, "two")]);
-        assert_eq!(&[0x40 | 62, 0x80 | 3], &res[0..2]);
-        assert_eq!("two", huff_decode(&res[2..]));
-        assert_eq!(5, res.len());
+        assert_eq!([0x40 | 62, 3, b't', b'w', b'o'], *res);
 
         // Encode the first one again
         let res = encode(&mut encoder, vec![header(name, "one")]);
@@ -545,7 +569,7 @@ mod test {
         // This will evict the first header, while still referencing the header
         // name
         let res = encode(&mut encoder, vec![header("foo", "baz")]);
-        assert_eq!(&[0x40 | 63, 0, 0x80 | 3], &res[..3]);
+        assert_eq!([0x40 | 63, 0, 3, b'b', b'a', b'z'], *res);
         assert_eq!(2, encoder.table.len());
 
         // Try adding the same header again
@@ -563,16 +587,16 @@ mod test {
         assert_eq!(encoder.table.len(), 0);
 
         let res = encode(&mut encoder, vec![header("foo", "bar")]);
-        assert_eq!(&[0, 0x80 | 2], &res[..2]);
+        assert_eq!(&[0x40, 0x80 | 2], &res[..2]);
         assert_eq!("foo", huff_decode(&res[2..4]));
-        assert_eq!(0x80 | 3, res[4]);
-        assert_eq!("bar", huff_decode(&res[5..8]));
+        assert_eq!(&[3, b'b', b'a', b'r'], &res[4..]);
         assert_eq!(0, encoder.table.len());
 
         // Encode a custom value
         let res = encode(&mut encoder, vec![header("transfer-encoding", "chunked")]);
-        assert_eq!(&[15, 42, 0x80 | 6], &res[..3]);
-        assert_eq!("chunked", huff_decode(&res[3..]));
+        assert_eq!(&[0x40 | 57, 0x80 | 6], &res[..2]);
+        assert_eq!("chunked", huff_decode(&res[2..]));
+        assert_eq!(0, encoder.table.len());
     }
 
     #[test]
@@ -622,15 +646,18 @@ mod test {
         assert_eq!(0, encoder.table.len());
 
         let res = encode(&mut encoder, vec![header("foo", "bar")]);
-        assert_eq!(0, res[0]);
+        assert_eq!(0x40, res[0]);
+        assert_eq!(0, encoder.table.len());
 
         encoder.update_max_size(100);
         let res = encode(&mut encoder, vec![header("foo", "bar")]);
-        assert_eq!(&[32 | 31, 69, 64], &res[..3]);
+        assert_eq!(&[32 | 31, 69, 0x40], &res[..3]);
+        assert_eq!(1, encoder.table.len());
 
         encoder.update_max_size(0);
         let res = encode(&mut encoder, vec![header("foo", "bar")]);
-        assert_eq!(&[32, 0], &res[..2]);
+        assert_eq!(&[32, 0x40], &res[..2]);
+        assert_eq!(0, encoder.table.len());
     }
 
     #[test]
@@ -670,9 +697,9 @@ mod test {
         assert_eq!(0x80 | 4, res[6]);
         assert_eq!("world", huff_decode(&res[7..11]));
 
-        // Next is not indexed
-        assert_eq!(&[15, 47, 0x80 | 3], &res[11..14]);
-        assert_eq!("zomg", huff_decode(&res[14..]));
+        assert_eq!(&[0x40 | 62, 0x80 | 3], &res[11..13]);
+        assert_eq!("zomg", huff_decode(&res[13..]));
+        assert_eq!(2, encoder.table.len());
     }
 
     #[test]
@@ -701,6 +728,14 @@ mod test {
 
     fn method(s: &str) -> Header<Option<HeaderName>> {
         Header::Method(Method::from_bytes(s.as_bytes()).unwrap())
+    }
+
+    fn authority(s: &str) -> Header<Option<HeaderName>> {
+        Header::Authority(BytesStr::from(s))
+    }
+
+    fn path(s: &str) -> Header<Option<HeaderName>> {
+        Header::Path(BytesStr::from(s))
     }
 
     fn header(name: &str, val: &str) -> Header<Option<HeaderName>> {
