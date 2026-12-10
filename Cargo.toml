@@ -1,5 +1,5 @@
 [package]
-name = "http2"
+name = "http2-vendit"
 # When releasing to crates.io:
 # - Update CHANGELOG.md.
 # - Create git tag
@@ -11,14 +11,17 @@ authors = [
     "Sean McArthur <sean@seanmonstar.com>",
 ]
 description = "An HTTP/2 client and server"
-documentation = "https://docs.rs/http2"
-repository = "https://github.com/0x676e67/http2"
+documentation = "https://docs.rs/http2-vendit"
+repository = "https://github.com/jay-l-e-e/http2"
 readme = "README.md"
 keywords = ["http", "http2", "async", "non-blocking"]
 categories = ["asynchronous", "web-programming", "network-programming"]
 exclude = ["fixtures/**", "ci/**"]
 edition = "2021"
 rust-version = "1.68"
+
+[lib]
+name = "http2"
 
 [features]
 # Enables `futures::Stream` implementations for various types.
