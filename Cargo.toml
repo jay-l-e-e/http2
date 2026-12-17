@@ -3,7 +3,7 @@ name = "http2-vendit"
 # When releasing to crates.io:
 # - Update CHANGELOG.md.
 # - Create git tag
-version = "0.5.21"
+version = "0.5.22"
 license = "MIT"
 authors = [
     "0x676e67 <gngppz@gmail.com>",

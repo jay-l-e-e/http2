@@ -2477,6 +2477,66 @@ async fn a_partial_final_write_keeps_the_upload_until_completion() {
 }
 
 #[tokio::test]
+async fn abrupt_shutdown_interrupts_an_upload_after_the_response_ends() {
+  use futures::FutureExt;
+  use tokio::io::AsyncWriteExt;
+
+  for (end_stream, refuse_alternative) in
+    [(false, false), (true, false), (false, true), (true, true)]
+  {
+    let (transport, mut peer) = tokio::io::duplex(4096);
+    peer
+      .write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0])
+      .await
+      .unwrap();
+    let mut builder = client::Builder::new();
+    if refuse_alternative {
+      builder
+        .alternative_service_handler(|_, _, _, _| Err(Reason::PROTOCOL_ERROR));
+    }
+    let (mut sender, mut connection) =
+      builder.handshake::<_, Bytes>(transport).await.unwrap();
+    let request = Request::post("https://example.com/").body(()).unwrap();
+    let (response, mut upload) = sender.send_request(request, false).unwrap();
+    assert!((&mut connection).now_or_never().is_none());
+    upload
+      .send_data(Bytes::from_static(b"pending"), end_stream)
+      .unwrap();
+    peer
+      .write_all(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88])
+      .await
+      .unwrap();
+    let response = connection.drive(response).await.unwrap();
+    assert!(poll_fn(|cx| upload.poll_reset(cx)).now_or_never().is_none());
+    let reason = if refuse_alternative {
+      peer
+        .write_all(&[0, 0, 4, 10, 0, 0, 0, 0, 1, 0, 0, b'h', b'3'])
+        .await
+        .unwrap();
+      let error = (&mut connection).await.unwrap_err();
+      assert_eq!(error.reason(), Some(Reason::PROTOCOL_ERROR));
+      Reason::PROTOCOL_ERROR
+    } else {
+      connection.abrupt_shutdown_with_debug_data(
+        Reason::CANCEL,
+        Bytes::from_static(b"stop"),
+      );
+      Reason::CANCEL
+    };
+    assert_eq!(
+      poll_fn(|cx| upload.poll_reset(cx))
+        .now_or_never()
+        .unwrap()
+        .unwrap(),
+      reason,
+    );
+    assert_eq!(response.status(), 200);
+    assert!(response.body().is_end_stream());
+    assert_eq!(sender.num_active_streams(), 0);
+  }
+}
+
+#[tokio::test]
 async fn a_failed_final_write_keeps_the_completed_response() {
   use futures::FutureExt;
   use tokio::io::AsyncWriteExt;

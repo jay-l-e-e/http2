@@ -314,7 +314,12 @@ impl State {
       && has_unfinished_upload
       && matches!(
         error,
-        Error::Io(..) | Error::GoAway(_, _, Initiator::RemoteInFlight)
+        Error::Io(..)
+          | Error::GoAway(
+            _,
+            _,
+            Initiator::RemoteInFlight | Initiator::User | Initiator::Library
+          )
       )
     {
       self.inner = Closed(Cause::UploadInterrupted(error.clone()));

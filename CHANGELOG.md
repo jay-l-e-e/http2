@@ -1,3 +1,7 @@
+# 0.5.22
+
+* Report the local shutdown reason to an unfinished upload while keeping a completed response available.
+
 # 0.5.21
 
 * Write the initial client settings and connection window update together with the preface. Both handshakes wait for the complete client SETTINGS frame. When the peer has sent its settings and the remaining connection window update is blocked, the connection driver finishes that write.
