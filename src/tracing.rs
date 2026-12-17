@@ -24,6 +24,9 @@ macro_rules! trace {
 
 pub(crate) use trace;
 
+#[cfg(not(feature = "tracing"))]
+pub(crate) struct DisabledSpan;
+
 macro_rules! trace_span {
     ($($arg:tt)*) => {
         {
@@ -31,6 +34,10 @@ macro_rules! trace_span {
             {
                 let _span = ::tracing::trace_span!($($arg)+);
                 _span.entered()
+            }
+            #[cfg(not(feature = "tracing"))]
+            {
+                $crate::tracing::DisabledSpan
             }
         }
     }

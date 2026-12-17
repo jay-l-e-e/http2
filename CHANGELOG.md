@@ -1,3 +1,18 @@
+# 0.5.21
+
+* Write the initial client settings and connection window update together with the preface. Both handshakes wait for the complete client SETTINGS frame. When the peer has sent its settings and the remaining connection window update is blocked, the connection driver finishes that write.
+* If initial settings are still blocked, a peer GOAWAY fails the client handshake immediately. Reading over 64 additional frames while blocked fails with ENHANCE_YOUR_CALM.
+* The initial stream window size must be at most 2,147,483,647. Larger values panic when configuring the builder.
+* Support connection-level and stream-level ALTSVC notifications and abrupt shutdown with debug data.
+* Validate request authorities, informational responses, content lengths and trailers. Consume buffered DATA before calling `trailers()`. An early call now returns an error.
+* Reject missing, incomplete or invalid initial client SETTINGS during the server handshake. The server starts the SETTINGS acknowledgement during the handshake. When the peer continues sending after its settings, the connection driver can finish flushing a buffered client preface.
+* Limit queued informational responses to 16 per stream. A seventeenth unread response resets that stream with ENHANCE_YOUR_CALM.
+* Preserve peer GOAWAY reasons, cancel requests waiting for stream capacity and process resets for outstanding server pushes during graceful shutdown.
+* Report whether an interrupted stream was within the peer's GOAWAY limit using `Error::check_in_flight_at_go_away()`. The peer might have processed the request.
+* Preserve complete responses if a connection ends during an upload. SendStream::poll_reset returns the reason for an interrupting GOAWAY and returns an error on I/O failure. An upload remains active for ALTSVC notifications until its final DATA or trailers are flushed. Returning reserved capacity can resume queued uploads.
+* Reject scoped IPv6 literals in request authorities. Equivalent unscoped IPv6 addresses and implicit default ports are recognized.
+* Correct stream scheduling, flow control, HPACK state and frame boundaries.
+
 # 0.4.15 (June 15, 2026)
 
 * Fix closing a connection when header size is "way too large" (currently x4 configured limit).

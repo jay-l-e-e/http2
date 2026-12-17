@@ -1,15 +1,15 @@
 use crate::codec::UserError;
-use crate::frame::{Priorities, PseudoOrder, Reason, StreamDependency, StreamId};
+use crate::frame::{PseudoOrder, Reason, StreamDependency, StreamId};
 use crate::{client, server, tracing};
 
 use crate::frame::DEFAULT_INITIAL_WINDOW_SIZE;
 use crate::proto::*;
 
 use bytes::Bytes;
-use futures_core::Stream;
+use std::fmt;
 use std::io;
 use std::marker::PhantomData;
-use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::AsyncRead;
@@ -18,12 +18,12 @@ use tokio::io::AsyncRead;
 #[derive(Debug)]
 pub(crate) struct Connection<T, P, B: Buf = Bytes>
 where
-    P: Peer,
+  P: Peer,
 {
-    /// Read / write frame values
-    codec: Codec<T, Prioritized<B>>,
+  /// Read / write frame values
+  codec: Codec<T, Prioritized<B>>,
 
-    inner: ConnectionInner<P, B>,
+  inner: ConnectionInner<P, B>,
 }
 
 // Extracted part of `Connection` which does not depend on `T`. Reduces the amount of duplicated
@@ -31,620 +31,870 @@ where
 #[derive(Debug)]
 struct ConnectionInner<P, B: Buf = Bytes>
 where
-    P: Peer,
+  P: Peer,
 {
-    /// Tracks the connection level state transitions.
-    state: State,
+  /// Tracks the connection level state transitions.
+  state: State,
 
-    /// An error to report back once complete.
-    ///
-    /// This exists separately from State in order to support
-    /// graceful shutdown.
-    error: Option<frame::GoAway>,
+  /// An error to report back once complete.
+  ///
+  /// This exists separately from State in order to support
+  /// graceful shutdown.
+  error: Option<frame::GoAway>,
 
-    /// Pending GOAWAY frames to write.
-    go_away: GoAway,
+  /// Pending GOAWAY frames to write.
+  go_away: GoAway,
 
-    /// Ping/pong handler
-    ping_pong: PingPong,
+  /// Ping/pong handler
+  ping_pong: PingPong,
 
-    /// Connection settings
-    settings: Settings,
+  /// Connection settings
+  settings: Settings,
 
-    /// Stream state handler
-    streams: Streams<B, P>,
+  /// Stream state handler
+  streams: Streams<B, P>,
 
-    /// A `tracing` span tracking the lifetime of the connection.
-    #[cfg(feature = "tracing")]
-    span: ::tracing::Span,
+  alternative_service_handler: Option<AlternativeServiceHandler>,
 
-    /// Client or server
-    _phantom: PhantomData<P>,
+  /// A `tracing` span tracking the lifetime of the connection.
+  #[cfg(feature = "tracing")]
+  span: ::tracing::Span,
+
+  /// Client or server
+  _phantom: PhantomData<P>,
 }
 
 struct DynConnection<'a, B: Buf = Bytes> {
-    state: &'a mut State,
+  state: &'a mut State,
 
-    go_away: &'a mut GoAway,
+  go_away: &'a mut GoAway,
 
-    streams: DynStreams<'a, B>,
+  streams: DynStreams<'a, B>,
 
-    error: &'a mut Option<frame::GoAway>,
+  error: &'a mut Option<frame::GoAway>,
 
-    ping_pong: &'a mut PingPong,
+  ping_pong: &'a mut PingPong,
+
+  alternative_service_handler: &'a Option<AlternativeServiceHandler>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct Config {
-    pub next_stream_id: StreamId,
-    pub initial_max_send_streams: usize,
-    pub max_send_buffer_size: usize,
-    pub reset_stream_duration: Duration,
-    pub reset_stream_max: usize,
-    pub remote_reset_stream_max: usize,
-    pub local_error_reset_streams_max: Option<usize>,
-    pub settings: frame::Settings,
-    pub headers_pseudo_order: Option<PseudoOrder>,
-    pub headers_stream_dependency: Option<StreamDependency>,
-    pub priorities: Option<Priorities>,
+  pub next_stream_id: StreamId,
+  pub initial_max_send_streams: usize,
+  pub max_send_buffer_size: usize,
+  pub reset_stream_duration: Duration,
+  pub reset_stream_max: usize,
+  pub remote_reset_stream_max: usize,
+  pub local_error_reset_streams_max: Option<usize>,
+  pub settings: frame::Settings,
+  pub headers_pseudo_order: Option<PseudoOrder>,
+  pub headers_stream_dependency: Option<StreamDependency>,
+  pub alternative_service_handler: Option<AlternativeServiceHandler>,
 }
+
+type AlternativeServiceCallback = dyn Fn(crate::StreamId, &[u8], &[u8], bool) -> Result<(), Reason>
+  + Send
+  + Sync
+  + std::panic::RefUnwindSafe;
+
+#[derive(Clone)]
+pub(crate) struct AlternativeServiceHandler(Arc<AlternativeServiceCallback>);
 
 #[derive(Debug)]
 enum State {
-    /// Currently open in a sane state
-    Open,
+  /// Currently open in a sane state
+  Open,
 
-    /// The codec must be flushed
-    Closing(Reason, Initiator),
+  /// The codec must be flushed
+  Closing(Reason, Initiator),
 
-    /// In a closed state
-    Closed(Reason, Initiator),
+  /// In a closed state
+  Closed(Reason, Initiator),
+}
+
+impl AlternativeServiceHandler {
+  pub(crate) fn new<Handler>(handler: Handler) -> AlternativeServiceHandler
+  where
+    Handler: Fn(crate::StreamId, &[u8], &[u8], bool) -> Result<(), Reason>
+      + Send
+      + Sync
+      + std::panic::RefUnwindSafe
+      + 'static,
+  {
+    AlternativeServiceHandler(Arc::new(handler))
+  }
+
+  fn handle(
+    &self,
+    frame: &frame::AlternativeService,
+    is_stream_active: bool,
+  ) -> Result<(), Reason> {
+    (self.0)(
+      crate::StreamId::from_internal(frame.stream_id()),
+      frame.origin(),
+      frame.value(),
+      is_stream_active,
+    )
+  }
+}
+
+impl fmt::Debug for AlternativeServiceHandler {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter
+      .debug_struct("AlternativeServiceHandler")
+      .finish_non_exhaustive()
+  }
 }
 
 impl<T, P, B> Connection<T, P, B>
 where
-    T: AsyncRead + AsyncWrite + Unpin,
-    P: Peer,
-    B: Buf,
+  T: AsyncRead + AsyncWrite + Unpin,
+  P: Peer,
+  B: Buf,
 {
-    pub fn new(codec: Codec<T, Prioritized<B>>, config: Config) -> Connection<T, P, B> {
-        fn streams_config(config: &Config) -> streams::Config {
-            streams::Config {
-                initial_max_send_streams: config.initial_max_send_streams,
-                local_max_buffer_size: config.max_send_buffer_size,
-                local_next_stream_id: config.next_stream_id,
-                local_push_enabled: config.settings.is_push_enabled().unwrap_or(true),
-                extended_connect_protocol_enabled: config
-                    .settings
-                    .is_extended_connect_protocol_enabled()
-                    .unwrap_or(false),
-                local_reset_duration: config.reset_stream_duration,
-                local_reset_max: config.reset_stream_max,
-                remote_reset_max: config.remote_reset_stream_max,
-                remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
-                remote_max_initiated: config
-                    .settings
-                    .max_concurrent_streams()
-                    .map(|max| max as usize),
-                local_max_error_reset_streams: config.local_error_reset_streams_max,
-                headers_stream_dependency: config.headers_stream_dependency,
-                headers_pseudo_order: config.headers_pseudo_order.clone(),
-                priorities: config.priorities.clone(),
-            }
-        }
-        let streams = Streams::new(streams_config(&config));
+  pub fn new(
+    mut codec: Codec<T, Prioritized<B>>,
+    config: Config,
+  ) -> Connection<T, P, B> {
+    fn streams_config(config: &Config) -> streams::Config {
+      streams::Config {
+        initial_max_send_streams: config.initial_max_send_streams,
+        local_max_buffer_size: config.max_send_buffer_size,
+        local_next_stream_id: config.next_stream_id,
+        local_push_enabled: config.settings.is_push_enabled().unwrap_or(true),
+        extended_connect_protocol_enabled: config
+          .settings
+          .is_extended_connect_protocol_enabled()
+          .unwrap_or(false),
+        local_reset_duration: config.reset_stream_duration,
+        local_reset_max: config.reset_stream_max,
+        remote_reset_max: config.remote_reset_stream_max,
+        remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
+        remote_max_initiated: config
+          .settings
+          .max_concurrent_streams()
+          .map(|max| max as usize),
+        local_max_error_reset_streams: config.local_error_reset_streams_max,
+        headers_stream_dependency: config.headers_stream_dependency,
+        headers_pseudo_order: config.headers_pseudo_order.clone(),
+      }
+    }
+    let streams = Streams::new(streams_config(&config));
+    #[cfg(feature = "tracing")]
+    let span =
+      ::tracing::debug_span!(parent: None, "Connection", peer = %P::NAME);
+    #[cfg(feature = "tracing")]
+    span.follows_from(::tracing::Span::current());
+    codec.require_initial_settings();
+    Connection {
+      codec,
+      inner: ConnectionInner {
+        state: State::Open,
+        error: None,
+        go_away: GoAway::new(),
+        ping_pong: PingPong::new(),
+        settings: Settings::new(config.settings),
+        streams,
+        alternative_service_handler: config.alternative_service_handler,
         #[cfg(feature = "tracing")]
-        let span = ::tracing::debug_span!(parent: None, "Connection", peer = %P::NAME);
-        #[cfg(feature = "tracing")]
-        span.follows_from(::tracing::Span::current());
-        Connection {
-            codec,
-            inner: ConnectionInner {
-                state: State::Open,
-                error: None,
-                go_away: GoAway::new(),
-                ping_pong: PingPong::new(),
-                settings: Settings::new(config.settings),
-                streams,
-                #[cfg(feature = "tracing")]
-                span,
-                _phantom: PhantomData,
-            },
+        span,
+        _phantom: PhantomData,
+      },
+    }
+  }
+
+  /// connection flow control
+  pub(crate) fn set_target_window_size(&mut self, size: WindowSize) {
+    let _res = self.inner.streams.set_target_connection_window_size(size);
+    // TODO: proper error handling
+    debug_assert!(_res.is_ok());
+  }
+
+  pub(crate) fn poll_finish_preface(
+    &mut self,
+    cx: &mut Context,
+  ) -> Poll<Result<(), crate::Error>> {
+    ready!(self
+      .inner
+      .streams
+      .poll_connection_window_update(cx, &mut self.codec))
+    .map_err(crate::Error::from_io)?;
+    self.codec.close_joined_write();
+    if self
+      .codec
+      .flush(cx)
+      .map_err(crate::Error::from_io)?
+      .is_pending()
+    {
+      ready!(self.codec.poll_prefetch(cx))?;
+    }
+    Poll::Ready(Ok(()))
+  }
+
+  pub(crate) fn poll_priorities(
+    &mut self,
+    cx: &mut Context,
+    priorities: &mut impl ExactSizeIterator<Item = frame::Priority>,
+  ) -> Poll<Result<(), Error>> {
+    let mut remaining = crate::codec::MAX_FRAMES_PER_POLL;
+    // Queue the priority frame if it exists
+    while priorities.len() > 0
+      && matches!(self.inner.state, State::Open)
+      && self.inner.error.is_none()
+      && !self.inner.go_away.is_going_away()
+    {
+      if remaining == 0 {
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+      }
+      let readiness =
+        if priorities.len() % crate::codec::MAX_FRAMES_PER_POLL == 0 {
+          self.codec.flush(cx)
+        } else {
+          self.codec.poll_ready(cx)
+        };
+      let result = match readiness {
+        Poll::Ready(Ok(())) => {
+          let priority = priorities.next().expect("missing priority");
+          self
+            .codec
+            .buffer(Frame::Priority(priority))
+            .expect("invalid priority");
+          remaining -= 1;
+          continue;
         }
+        Poll::Ready(Err(error)) => Err(error.into()),
+        Poll::Pending => ready!(self.poll_frames(cx, &mut remaining)),
+      };
+      self.inner.as_dyn().handle_frame_result(result)?;
     }
+    Poll::Ready(Ok(()))
+  }
 
-    /// connection flow control
-    pub(crate) fn set_target_window_size(&mut self, size: WindowSize) {
-        let _res = self.inner.streams.set_target_connection_window_size(size);
-        // TODO: proper error handling
-        debug_assert!(_res.is_ok());
+  /// Send a new SETTINGS frame with an updated initial window size.
+  pub(crate) fn set_initial_window_size(
+    &mut self,
+    size: WindowSize,
+  ) -> Result<(), UserError> {
+    let mut settings = frame::Settings::default();
+    settings.set_initial_window_size(Some(size));
+    self.inner.settings.send_settings(settings)
+  }
+
+  /// Send a new SETTINGS frame with extended CONNECT protocol enabled.
+  pub(crate) fn set_enable_connect_protocol(
+    &mut self,
+  ) -> Result<(), UserError> {
+    let mut settings = frame::Settings::default();
+    settings.set_enable_connect_protocol(Some(1));
+    self.inner.settings.send_settings(settings)
+  }
+
+  /// Returns the maximum number of concurrent streams that may be initiated
+  /// by this peer.
+  pub(crate) fn max_send_streams(&self) -> usize {
+    self.inner.streams.max_send_streams()
+  }
+
+  /// Returns the maximum number of concurrent streams that may be initiated
+  /// by the remote peer.
+  pub(crate) fn max_recv_streams(&self) -> usize {
+    self.inner.streams.max_recv_streams()
+  }
+
+  #[cfg(feature = "unstable")]
+  pub fn num_wired_streams(&self) -> usize {
+    self.inner.streams.num_wired_streams()
+  }
+
+  fn finish_flushed_upload(&mut self) {
+    if let Some(id) = self.codec.take_flushed_upload() {
+      self.inner.streams.finish_upload_flush(id);
     }
+  }
 
-    /// Send a new SETTINGS frame with an updated initial window size.
-    pub(crate) fn set_initial_window_size(&mut self, size: WindowSize) -> Result<(), UserError> {
-        let mut settings = frame::Settings::default();
-        settings.set_initial_window_size(Some(size));
-        self.inner.settings.send_settings(settings)
+  /// Returns `Ready` when the connection is ready to receive a frame.
+  ///
+  /// Returns `Error` as this may raise errors that are caused by delayed
+  /// processing of received frames.
+  fn poll_ready(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
+    #[cfg(feature = "tracing")]
+    let _e = self.inner.span.enter();
+    let _span = tracing::trace_span!("poll_ready");
+    // The order of these calls don't really matter too much
+    ready!(self.inner.ping_pong.send_pending_pong(cx, &mut self.codec))?;
+    ready!(self.inner.ping_pong.send_pending_ping(cx, &mut self.codec))?;
+    ready!(self.inner.settings.poll_send(
+      cx,
+      &mut self.codec,
+      &mut self.inner.streams
+    ))?;
+    ready!(self.inner.streams.send_pending_refusal(cx, &mut self.codec))?;
+
+    Poll::Ready(Ok(()))
+  }
+
+  /// Send any pending GOAWAY frames.
+  ///
+  /// This will return `Some(reason)` if the connection should be closed
+  /// afterwards. If this is a graceful shutdown, this returns `None`.
+  fn poll_go_away(
+    &mut self,
+    cx: &mut Context,
+  ) -> Poll<Option<io::Result<Reason>>> {
+    self.inner.go_away.send_pending_go_away(cx, &mut self.codec)
+  }
+
+  pub fn go_away_from_user(&mut self, e: Reason) {
+    self.inner.as_dyn().go_away_from_user(e)
+  }
+
+  pub fn go_away_from_user_with_debug_data(
+    &mut self,
+    e: Reason,
+    debug_data: Bytes,
+  ) {
+    self
+      .inner
+      .as_dyn()
+      .go_away_from_user_with_debug_data(e, debug_data)
+  }
+
+  fn take_error(
+    &mut self,
+    ours: Reason,
+    initiator: Initiator,
+  ) -> Result<(), Error> {
+    let (debug_data, theirs) = self
+      .inner
+      .error
+      .take()
+      .as_ref()
+      .map_or((Bytes::new(), Reason::NO_ERROR), |frame| {
+        (frame.debug_data().clone(), frame.reason())
+      });
+
+    match (ours, theirs) {
+      (Reason::NO_ERROR, Reason::NO_ERROR) => Ok(()),
+      (ours, Reason::NO_ERROR) => {
+        Err(Error::GoAway(Bytes::new(), ours, initiator))
+      }
+      // If both sides reported an error, give their
+      // error back to th user. We assume our error
+      // was a consequence of their error, and less
+      // important.
+      (_, theirs) => Err(Error::remote_go_away(debug_data, theirs)),
     }
+  }
 
-    /// Send a new SETTINGS frame with extended CONNECT protocol enabled.
-    pub(crate) fn set_enable_connect_protocol(&mut self) -> Result<(), UserError> {
-        let mut settings = frame::Settings::default();
-        settings.set_enable_connect_protocol(Some(1));
-        self.inner.settings.send_settings(settings)
+  /// Closes the connection by transitioning to a GOAWAY state
+  /// iff there are no streams or references
+  pub fn maybe_close_connection_if_no_streams(&mut self) {
+    // If we poll() and realize that there are no streams or references
+    // then we can close the connection by transitioning to GOAWAY
+    if !self.inner.streams.has_streams_or_other_references() {
+      self.inner.as_dyn().close_idle();
     }
+  }
 
-    /// Returns the maximum number of concurrent streams that may be initiated
-    /// by this peer.
-    pub(crate) fn max_send_streams(&self) -> usize {
-        self.inner.streams.max_send_streams()
-    }
+  /// Checks if there are any streams
+  pub fn has_streams(&self) -> bool {
+    self.inner.streams.has_streams()
+  }
 
-    /// Returns the maximum number of concurrent streams that may be initiated
-    /// by the remote peer.
-    pub(crate) fn max_recv_streams(&self) -> usize {
-        self.inner.streams.max_recv_streams()
-    }
+  /// Checks if there are any streams or references left
+  pub fn has_streams_or_other_references(&self) -> bool {
+    // If we poll() and realize that there are no streams or references
+    // then we can close the connection by transitioning to GOAWAY
+    self.inner.streams.has_streams_or_other_references()
+  }
 
-    #[cfg(feature = "unstable")]
-    pub fn num_wired_streams(&self) -> usize {
-        self.inner.streams.num_wired_streams()
-    }
+  pub(crate) fn take_user_pings(&mut self) -> Option<UserPings> {
+    self.inner.ping_pong.take_user_pings()
+  }
 
-    /// Returns `Ready` when the connection is ready to receive a frame.
-    ///
-    /// Returns `Error` as this may raise errors that are caused by delayed
-    /// processing of received frames.
-    fn poll_ready(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
-        #[cfg(feature = "tracing")]
-        let _e = self.inner.span.enter();
-        let _span = tracing::trace_span!("poll_ready");
-        // The order of these calls don't really matter too much
-        ready!(self.inner.ping_pong.send_pending_pong(cx, &mut self.codec))?;
-        ready!(self.inner.ping_pong.send_pending_ping(cx, &mut self.codec))?;
-        ready!(self
-            .inner
-            .settings
-            .poll_send(cx, &mut self.codec, &mut self.inner.streams))?;
-        ready!(self.inner.streams.send_pending_refusal(cx, &mut self.codec))?;
+  /// Advances the internal state of the connection.
+  pub fn poll(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
+    // XXX(eliza): cloning the span is unfortunately necessary here in
+    // order to placate the borrow checker — `self` is mutably borrowed by
+    // `poll_frames`, which means that we can't borrow `self.span` to enter it.
+    // The clone is just an atomic ref bump.
+    #[cfg(feature = "tracing")]
+    let _span1 = self.inner.span.clone().entered();
+    let _span2 = tracing::trace_span!("poll");
 
-        Poll::Ready(Ok(()))
-    }
+    let mut remaining = crate::codec::MAX_FRAMES_PER_POLL;
+    loop {
+      tracing::trace!(connection.state = ?self.inner.state);
+      // TODO: probably clean up this glob of code
+      match self.inner.state {
+        // When open, continue to poll a frame
+        State::Open => {
+          let result = match self.poll_frames(cx, &mut remaining) {
+            Poll::Ready(result) => result,
+            // The connection is not ready to make progress
+            Poll::Pending => {
+              // Ensure all window updates have been sent.
+              //
+              // This will also handle flushing `self.codec`
+              let result =
+                self.inner.streams.poll_complete(cx, &mut self.codec);
+              self.finish_flushed_upload();
+              if let Err(error) = ready!(result) {
+                return Poll::Ready(Err(
+                  self.inner.as_dyn().handle_io_error(error.into()),
+                ));
+              }
 
-    /// Send any pending GOAWAY frames.
-    ///
-    /// This will return `Some(reason)` if the connection should be closed
-    /// afterwards. If this is a graceful shutdown, this returns `None`.
-    fn poll_go_away(&mut self, cx: &mut Context) -> Poll<Option<io::Result<Reason>>> {
-        self.inner.go_away.send_pending_go_away(cx, &mut self.codec)
-    }
+              if remaining == 0 {
+                return Poll::Pending;
+              }
 
-    pub fn go_away_from_user(&mut self, e: Reason) {
-        self.inner.as_dyn().go_away_from_user(e)
-    }
+              if (self.inner.error.is_some()
+                || self.inner.go_away.should_close_on_idle())
+                && !self.inner.streams.has_streams()
+              {
+                self.inner.as_dyn().close_idle();
+                continue;
+              }
 
-    fn take_error(&mut self, ours: Reason, initiator: Initiator) -> Result<(), Error> {
-        let (debug_data, theirs) = self
-            .inner
-            .error
-            .take()
-            .as_ref()
-            .map_or((Bytes::new(), Reason::NO_ERROR), |frame| {
-                (frame.debug_data().clone(), frame.reason())
-            });
-
-        match (ours, theirs) {
-            (Reason::NO_ERROR, Reason::NO_ERROR) => Ok(()),
-            (ours, Reason::NO_ERROR) => Err(Error::GoAway(Bytes::new(), ours, initiator)),
-            // If both sides reported an error, give their
-            // error back to th user. We assume our error
-            // was a consequence of their error, and less
-            // important.
-            (_, theirs) => Err(Error::remote_go_away(debug_data, theirs)),
-        }
-    }
-
-    /// Closes the connection by transitioning to a GOAWAY state
-    /// iff there are no streams or references
-    pub fn maybe_close_connection_if_no_streams(&mut self) {
-        // If we poll() and realize that there are no streams or references
-        // then we can close the connection by transitioning to GOAWAY
-        if !self.inner.streams.has_streams_or_other_references() {
-            self.inner.as_dyn().go_away_now(Reason::NO_ERROR);
-        }
-    }
-
-    /// Checks if there are any streams
-    pub fn has_streams(&self) -> bool {
-        self.inner.streams.has_streams()
-    }
-
-    /// Checks if there are any streams or references left
-    pub fn has_streams_or_other_references(&self) -> bool {
-        // If we poll() and realize that there are no streams or references
-        // then we can close the connection by transitioning to GOAWAY
-        self.inner.streams.has_streams_or_other_references()
-    }
-
-    pub(crate) fn take_user_pings(&mut self) -> Option<UserPings> {
-        self.inner.ping_pong.take_user_pings()
-    }
-
-    /// Advances the internal state of the connection.
-    pub fn poll(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
-        // XXX(eliza): cloning the span is unfortunately necessary here in
-        // order to placate the borrow checker — `self` is mutably borrowed by
-        // `poll2`, which means that we can't borrow `self.span` to enter it.
-        // The clone is just an atomic ref bump.
-        #[cfg(feature = "tracing")]
-        let _span1 = self.inner.span.clone().entered();
-        let _span2 = tracing::trace_span!("poll");
-
-        loop {
-            tracing::trace!(connection.state = ?self.inner.state);
-            // TODO: probably clean up this glob of code
-            match self.inner.state {
-                // When open, continue to poll a frame
-                State::Open => {
-                    let result = match self.poll2(cx) {
-                        Poll::Ready(result) => result,
-                        // The connection is not ready to make progress
-                        Poll::Pending => {
-                            // Ensure all window updates have been sent.
-                            //
-                            // This will also handle flushing `self.codec`
-                            ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
-
-                            if (self.inner.error.is_some()
-                                || self.inner.go_away.should_close_on_idle())
-                                && !self.inner.streams.has_streams()
-                            {
-                                self.inner.as_dyn().go_away_now(Reason::NO_ERROR);
-                                continue;
-                            }
-
-                            return Poll::Pending;
-                        }
-                    };
-
-                    self.inner.as_dyn().handle_poll2_result(result)?
-                }
-                State::Closing(reason, initiator) => {
-                    tracing::trace!("connection closing after flush");
-                    // Flush/shutdown the codec
-                    ready!(self.codec.shutdown(cx))?;
-
-                    // Transition the state to error
-                    self.inner.state = State::Closed(reason, initiator);
-                }
-                State::Closed(reason, initiator) => {
-                    return Poll::Ready(self.take_error(reason, initiator));
-                }
+              return Poll::Pending;
             }
+          };
+
+          self.inner.as_dyn().handle_frame_result(result)?
         }
-    }
+        State::Closing(reason, initiator) => {
+          tracing::trace!("connection closing after flush");
+          // Flush/shutdown the codec
+          if let Err(error) = ready!(self.codec.shutdown(cx)) {
+            return Poll::Ready(Err(
+              self.inner.as_dyn().handle_io_error(error.into()),
+            ));
+          }
 
-    fn poll2(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
-        // This happens outside of the loop to prevent needing to do a clock
-        // check and then comparison of the queue possibly multiple times a
-        // second (and thus, the clock wouldn't have changed enough to matter).
-        self.clear_expired_reset_streams();
-
-        loop {
-            // First, ensure that the `Connection` is able to receive a frame
-            //
-            // The order here matters:
-            // - poll_go_away may buffer a graceful shutdown GOAWAY frame
-            // - If it has, we've also added a PING to be sent in poll_ready
-            if let Some(reason) = ready!(self.poll_go_away(cx)?) {
-                if self.inner.go_away.should_close_now() {
-                    if self.inner.go_away.is_user_initiated() {
-                        // A user initiated abrupt shutdown shouldn't return
-                        // the same error back to the user.
-                        return Poll::Ready(Ok(()));
-                    } else {
-                        return Poll::Ready(Err(Error::library_go_away(reason)));
-                    }
-                }
-                // Only NO_ERROR should be waiting for idle
-                debug_assert_eq!(
-                    reason,
-                    Reason::NO_ERROR,
-                    "graceful GOAWAY should be NO_ERROR"
-                );
-            }
-            ready!(self.poll_ready(cx))?;
-
-            match self
-                .inner
-                .as_dyn()
-                .recv_frame(ready!(Pin::new(&mut self.codec).poll_next(cx)?))?
-            {
-                ReceivedFrame::Settings(frame) => {
-                    self.inner.settings.recv_settings(
-                        frame,
-                        &mut self.codec,
-                        &mut self.inner.streams,
-                    )?;
-                }
-                ReceivedFrame::Continue => (),
-                ReceivedFrame::Done => {
-                    return Poll::Ready(Ok(()));
-                }
-            }
+          // Transition the state to error
+          self.inner.state = State::Closed(reason, initiator);
         }
+        State::Closed(reason, initiator) => {
+          return Poll::Ready(self.take_error(reason, initiator));
+        }
+      }
     }
+  }
 
-    fn clear_expired_reset_streams(&mut self) {
-        self.inner.streams.clear_expired_reset_streams();
+  fn poll_frames(
+    &mut self,
+    cx: &mut Context,
+    remaining: &mut usize,
+  ) -> Poll<Result<(), Error>> {
+    // This happens outside of the loop to prevent needing to do a clock
+    // check and then comparison of the queue possibly multiple times a
+    // second (and thus, the clock wouldn't have changed enough to matter).
+    self.clear_expired_reset_streams();
+
+    loop {
+      // First, ensure that the `Connection` is able to receive a frame
+      //
+      // The order here matters:
+      // - poll_go_away may buffer a graceful shutdown GOAWAY frame
+      // - If it has, we've also added a PING to be sent in poll_ready
+      let go_away = self.poll_go_away(cx);
+      self.finish_flushed_upload();
+      if let Some(reason) = ready!(go_away?) {
+        if self.inner.go_away.should_close_now() {
+          if self.inner.go_away.is_user_initiated() {
+            // A user initiated abrupt shutdown shouldn't return
+            // the same error back to the user.
+            return Poll::Ready(Ok(()));
+          } else {
+            return Poll::Ready(Err(Error::library_go_away(reason)));
+          }
+        }
+        // Only NO_ERROR should be waiting for idle
+        debug_assert_eq!(
+          reason,
+          Reason::NO_ERROR,
+          "graceful GOAWAY should be NO_ERROR"
+        );
+      } else if self.inner.go_away.should_close_now() {
+        return Poll::Ready(Ok(()));
+      }
+      let ready = self.poll_ready(cx);
+      self.finish_flushed_upload();
+      ready!(ready)?;
+
+      let frame = match ready!(self.codec.poll_frame(cx, remaining)) {
+        Some(Err((frame::Kind::Priority, Error::Reset(id, reason, _)))) => {
+          self.inner.streams.as_dyn().reset_priority(id, reason)?;
+          continue;
+        }
+        Some(Err((_, error))) => return Poll::Ready(Err(error)),
+        Some(Ok(frame)) => Some(frame),
+        None => None,
+      };
+      match self.inner.as_dyn().recv_frame(frame)? {
+        ReceivedFrame::Settings(frame) => {
+          self.inner.settings.recv_settings(
+            *frame,
+            &mut self.codec,
+            &mut self.inner.streams,
+          )?;
+        }
+        ReceivedFrame::Continue => (),
+        ReceivedFrame::Done => {
+          return Poll::Ready(Ok(()));
+        }
+      }
     }
+  }
+
+  fn clear_expired_reset_streams(&mut self) {
+    self.inner.streams.clear_expired_reset_streams();
+  }
 }
 
 impl<P, B> ConnectionInner<P, B>
 where
-    P: Peer,
-    B: Buf,
+  P: Peer,
+  B: Buf,
 {
-    fn as_dyn(&mut self) -> DynConnection<'_, B> {
-        let ConnectionInner {
-            state,
-            go_away,
-            streams,
-            error,
-            ping_pong,
-            ..
-        } = self;
-        let streams = streams.as_dyn();
-        DynConnection {
-            state,
-            go_away,
-            streams,
-            error,
-            ping_pong,
-        }
+  fn as_dyn(&mut self) -> DynConnection<'_, B> {
+    let ConnectionInner {
+      state,
+      go_away,
+      streams,
+      alternative_service_handler,
+      error,
+      ping_pong,
+      ..
+    } = self;
+    let streams = streams.as_dyn();
+    DynConnection {
+      state,
+      go_away,
+      streams,
+      error,
+      ping_pong,
+      alternative_service_handler,
     }
+  }
 }
 
 impl<B> DynConnection<'_, B>
 where
-    B: Buf,
+  B: Buf,
 {
-    fn go_away(&mut self, id: StreamId, e: Reason) {
-        let frame = frame::GoAway::new(id, e);
-        self.streams.send_go_away(id);
-        self.go_away.go_away(frame);
+  fn go_away(&mut self, id: StreamId, e: Reason) {
+    let frame = frame::GoAway::new(id, e);
+    self.streams.send_go_away(id);
+    self.go_away.go_away(frame);
+  }
+
+  fn go_away_now(&mut self, e: Reason) {
+    let last_processed_id = self.streams.last_processed_id();
+    let frame = frame::GoAway::new(last_processed_id, e);
+    self.go_away.go_away_now(frame);
+  }
+
+  fn close_idle(&mut self) {
+    if self.streams.is_server() {
+      self.go_away_now(Reason::NO_ERROR);
+    } else {
+      self.go_away.close_without_go_away();
     }
+  }
 
-    fn go_away_now(&mut self, e: Reason) {
-        let last_processed_id = self.streams.last_processed_id();
-        let frame = frame::GoAway::new(last_processed_id, e);
-        self.go_away.go_away_now(frame);
+  fn go_away_now_data(&mut self, e: Reason, data: Bytes) {
+    let last_processed_id = self.streams.last_processed_id();
+    let frame = frame::GoAway::with_debug_data(last_processed_id, e, data);
+    self.go_away.go_away_now(frame);
+  }
+
+  fn go_away_from_user(&mut self, e: Reason) {
+    self.go_away_from_user_with_debug_data(e, Bytes::new());
+  }
+
+  fn go_away_from_user_with_debug_data(
+    &mut self,
+    e: Reason,
+    debug_data: Bytes,
+  ) {
+    let last_processed_id = self.streams.last_processed_id();
+    let frame =
+      frame::GoAway::with_debug_data(last_processed_id, e, debug_data);
+    self.go_away.go_away_from_user(frame);
+
+    // Notify all streams of reason we're abruptly closing.
+    self.streams.handle_error(Error::user_go_away(e));
+  }
+
+  fn handle_io_error(&mut self, error: Error) -> Error {
+    self.streams.handle_error(error.clone());
+    if let Some(frame) = self
+      .error
+      .as_ref()
+      .filter(|frame| frame.reason() != Reason::NO_ERROR)
+    {
+      Error::remote_go_away(frame.debug_data().clone(), frame.reason())
+    } else {
+      error
     }
+  }
 
-    fn go_away_now_data(&mut self, e: Reason, data: Bytes) {
-        let last_processed_id = self.streams.last_processed_id();
-        let frame = frame::GoAway::with_debug_data(last_processed_id, e, data);
-        self.go_away.go_away_now(frame);
-    }
-
-    fn go_away_from_user(&mut self, e: Reason) {
-        let last_processed_id = self.streams.last_processed_id();
-        let frame = frame::GoAway::new(last_processed_id, e);
-        self.go_away.go_away_from_user(frame);
-
-        // Notify all streams of reason we're abruptly closing.
-        self.streams.handle_error(Error::user_go_away(e));
-    }
-
-    fn handle_poll2_result(&mut self, result: Result<(), Error>) -> Result<(), Error> {
-        match result {
-            // The connection has shutdown normally
-            Ok(()) => {
-                *self.state = State::Closing(Reason::NO_ERROR, Initiator::Library);
-                Ok(())
-            }
-            // Attempting to read a frame resulted in a connection level
-            // error. This is handled by setting a GOAWAY frame followed by
-            // terminating the connection.
-            Err(Error::GoAway(debug_data, reason, initiator)) => {
-                self.handle_go_away(reason, debug_data, initiator);
-                Ok(())
-            }
-            // Attempting to read a frame resulted in a stream level error.
-            // Locally detected stream errors are reported to the peer with
-            // RST_STREAM. Remotely initiated resets have already been applied
-            // by the streams state machine and must not be echoed back.
-            Err(Error::Reset(id, reason, initiator)) => {
-                if initiator == Initiator::Remote {
-                    tracing::trace!(?id, ?reason, ?initiator, "stream reset");
-                    return Ok(());
-                }
-
-                debug_assert_eq!(initiator, Initiator::Library);
-                tracing::trace!(?id, ?reason, ?initiator, "stream error");
-                match self.streams.send_reset(id, reason) {
-                    Ok(()) => (),
-                    Err(crate::proto::error::GoAway { debug_data, reason }) => {
-                        self.handle_go_away(reason, debug_data, Initiator::Library);
-                    }
-                }
-                Ok(())
-            }
-            // Attempting to read a frame resulted in an I/O error. All
-            // active streams must be reset.
-            //
-            // TODO: Are I/O errors recoverable?
-            Err(Error::Io(kind, inner)) => {
-                tracing::debug!(error = ?kind, "Connection::poll; IO error");
-                let e = Error::Io(kind, inner);
-
-                // Reset all active streams
-                self.streams.handle_error(e.clone());
-
-                // Some client implementations drop the connections without notifying its peer
-                // Attempting to read after the client dropped the connection results in UnexpectedEof
-                // If as a server, we don't have anything more to send, just close the connection
-                // without error
-                //
-                // See https://github.com/hyperium/hyper/issues/3427
-                if self.streams.is_buffer_empty()
-                    && matches!(kind, io::ErrorKind::UnexpectedEof)
-                    && (self.streams.is_server()
-                        || self.error.as_ref().map(|f| f.reason() == Reason::NO_ERROR)
-                            == Some(true))
-                {
-                    *self.state = State::Closed(Reason::NO_ERROR, Initiator::Library);
-                    return Ok(());
-                }
-
-                // Return the error
-                Err(e)
-            }
-        }
-    }
-
-    fn handle_go_away(&mut self, reason: Reason, debug_data: Bytes, initiator: Initiator) {
-        let e = Error::GoAway(debug_data.clone(), reason, initiator);
-        tracing::debug!(error = ?e, "Connection::poll; connection error");
-
-        // We may have already sent a GOAWAY for this error,
-        // if so, don't send another, just flush and close up.
-        if self
-            .go_away
-            .going_away()
-            .map_or(false, |frame| frame.reason() == reason)
-        {
-            tracing::trace!("    -> already going away");
-            *self.state = State::Closing(reason, initiator);
-            return;
+  fn handle_frame_result(
+    &mut self,
+    result: Result<(), Error>,
+  ) -> Result<(), Error> {
+    match result {
+      // The connection has shutdown normally
+      Ok(()) => {
+        *self.state = State::Closing(Reason::NO_ERROR, Initiator::Library);
+        Ok(())
+      }
+      // Attempting to read a frame resulted in a connection level
+      // error. This is handled by setting a GOAWAY frame followed by
+      // terminating the connection.
+      Err(Error::GoAway(debug_data, reason, initiator)) => {
+        self.handle_go_away(reason, debug_data, initiator);
+        Ok(())
+      }
+      // Attempting to read a frame resulted in a stream level error.
+      // Locally detected stream errors are reported to the peer with
+      // RST_STREAM. Remotely initiated resets have already been applied
+      // by the streams state machine and must not be echoed back.
+      Err(Error::Reset(id, reason, initiator)) => {
+        if initiator == Initiator::Remote {
+          tracing::trace!(?id, ?reason, ?initiator, "stream reset");
+          return Ok(());
         }
 
+        debug_assert_eq!(initiator, Initiator::Library);
+        tracing::trace!(?id, ?reason, ?initiator, "stream error");
+        match self.streams.send_reset(id, reason) {
+          Ok(()) => (),
+          Err(crate::proto::error::GoAway { debug_data, reason }) => {
+            self.handle_go_away(reason, debug_data, Initiator::Library);
+          }
+        }
+        Ok(())
+      }
+      // Attempting to read a frame resulted in an I/O error. All
+      // active streams must be reset.
+      //
+      // TODO: Are I/O errors recoverable?
+      Err(Error::Io(kind, inner)) => {
+        tracing::debug!(error = ?kind, "Connection::poll; IO error");
         // Reset all active streams
-        self.streams.handle_error(e);
-        self.go_away_now_data(reason, debug_data);
-    }
-
-    fn recv_frame(&mut self, frame: Option<Frame>) -> Result<ReceivedFrame, Error> {
-        use crate::frame::Frame::*;
-        match frame {
-            Some(Headers(frame)) => {
-                tracing::trace!(?frame, "recv HEADERS");
-                self.streams.recv_headers(frame)?;
-            }
-            Some(Data(frame)) => {
-                tracing::trace!(?frame, "recv DATA");
-                self.streams.recv_data(frame)?;
-            }
-            Some(Reset(frame)) => {
-                tracing::trace!(?frame, "recv RST_STREAM");
-                self.streams.recv_reset(frame)?;
-            }
-            Some(PushPromise(frame)) => {
-                tracing::trace!(?frame, "recv PUSH_PROMISE");
-                self.streams.recv_push_promise(frame)?;
-            }
-            Some(Settings(frame)) => {
-                tracing::trace!(?frame, "recv SETTINGS");
-                return Ok(ReceivedFrame::Settings(frame));
-            }
-            Some(GoAway(frame)) => {
-                tracing::trace!(?frame, "recv GOAWAY");
-                // This should prevent starting new streams,
-                // but should allow continuing to process current streams
-                // until they are all EOS. Once they are, State should
-                // transition to GoAway.
-                self.streams.recv_go_away(&frame)?;
-                *self.error = Some(frame);
-            }
-            Some(Ping(frame)) => {
-                tracing::trace!(?frame, "recv PING");
-                let status = self.ping_pong.recv_ping(frame);
-                if status.is_shutdown() {
-                    assert!(
-                        self.go_away.is_going_away(),
-                        "received unexpected shutdown ping"
-                    );
-
-                    let last_processed_id = self.streams.last_processed_id();
-                    self.go_away(last_processed_id, Reason::NO_ERROR);
-                }
-            }
-            Some(WindowUpdate(frame)) => {
-                tracing::trace!(?frame, "recv WINDOW_UPDATE");
-                self.streams.recv_window_update(frame)?;
-            }
-            Some(Priority(_frame)) => {
-                tracing::trace!(?_frame, "recv PRIORITY");
-                // TODO: handle
-            }
-            None => {
-                tracing::trace!("codec closed");
-                self.streams.recv_eof(false).expect("mutex poisoned");
-                return Ok(ReceivedFrame::Done);
-            }
+        let e = self.handle_io_error(Error::Io(kind, inner));
+        if !matches!(e, Error::Io(..)) {
+          return Err(e);
         }
-        Ok(ReceivedFrame::Continue)
+
+        // Some client implementations drop the connections without notifying its peer
+        // Attempting to read after the client dropped the connection results in UnexpectedEof
+        // If as a server, we don't have anything more to send, just close the connection
+        // without error
+        //
+        // See https://github.com/hyperium/hyper/issues/3427
+        if self.streams.is_buffer_empty()
+          && matches!(kind, io::ErrorKind::UnexpectedEof)
+          && (self.streams.is_server()
+            || self.error.as_ref().map(|f| f.reason() == Reason::NO_ERROR)
+              == Some(true))
+        {
+          *self.state = State::Closed(Reason::NO_ERROR, Initiator::Library);
+          return Ok(());
+        }
+
+        // Return the error
+        Err(e)
+      }
     }
+  }
+
+  fn handle_go_away(
+    &mut self,
+    reason: Reason,
+    debug_data: Bytes,
+    initiator: Initiator,
+  ) {
+    let e = Error::GoAway(debug_data.clone(), reason, initiator);
+    tracing::debug!(error = ?e, "Connection::poll; connection error");
+
+    // We may have already sent a GOAWAY for this error,
+    // if so, don't send another, just flush and close up.
+    if self
+      .go_away
+      .going_away()
+      .map_or(false, |frame| frame.reason() == reason)
+    {
+      tracing::trace!("    -> already going away");
+      *self.state = State::Closing(reason, initiator);
+      return;
+    }
+
+    // Reset all active streams
+    self.streams.handle_error(e);
+    self.go_away_now_data(reason, debug_data);
+  }
+
+  fn recv_frame(
+    &mut self,
+    frame: Option<Frame>,
+  ) -> Result<ReceivedFrame, Error> {
+    use crate::frame::Frame::*;
+    match frame {
+      Some(Headers(frame)) => {
+        tracing::trace!(?frame, "recv HEADERS");
+        self.streams.recv_headers(frame)?;
+      }
+      Some(Data(frame)) => {
+        tracing::trace!(?frame, "recv DATA");
+        self.streams.recv_data(frame)?;
+      }
+      Some(Reset(frame)) => {
+        tracing::trace!(?frame, "recv RST_STREAM");
+        self.streams.recv_reset(frame)?;
+      }
+      Some(PushPromise(frame)) => {
+        tracing::trace!(?frame, "recv PUSH_PROMISE");
+        self.streams.recv_push_promise(frame)?;
+      }
+      Some(Settings(frame)) => {
+        tracing::trace!(?frame, "recv SETTINGS");
+        return Ok(ReceivedFrame::Settings(Box::new(frame)));
+      }
+      Some(GoAway(frame)) => {
+        tracing::trace!(?frame, "recv GOAWAY");
+        // This should prevent starting new streams,
+        // but should allow continuing to process current streams
+        // until they are all EOS. Once they are, State should
+        // transition to GoAway.
+        self.streams.recv_go_away(&frame)?;
+        if self.error.is_none() || frame.reason() != Reason::NO_ERROR {
+          *self.error = Some(frame);
+        }
+      }
+      Some(Ping(frame)) => {
+        tracing::trace!(?frame, "recv PING");
+        let status = self.ping_pong.recv_ping(frame);
+        if status.check_shutdown() {
+          assert!(
+            self.go_away.is_going_away(),
+            "received unexpected shutdown ping"
+          );
+
+          let last_processed_id = self.streams.last_processed_id();
+          self.go_away(last_processed_id, Reason::NO_ERROR);
+        }
+      }
+      Some(WindowUpdate(frame)) => {
+        tracing::trace!(?frame, "recv WINDOW_UPDATE");
+        self.streams.recv_window_update(frame)?;
+      }
+      Some(Priority(_frame)) => {
+        tracing::trace!(?_frame, "recv PRIORITY");
+        // TODO: handle
+      }
+      Some(AlternativeService(frame)) => {
+        if let Some(handler) = self.alternative_service_handler {
+          let is_stream_active =
+            self.streams.check_stream_active(frame.stream_id());
+
+          handler
+            .handle(&frame, is_stream_active)
+            .map_err(Error::library_go_away)?;
+        }
+      }
+      None => {
+        tracing::trace!("codec closed");
+        self.streams.recv_eof(false).expect("mutex poisoned");
+        return Ok(ReceivedFrame::Done);
+      }
+    }
+    Ok(ReceivedFrame::Continue)
+  }
 }
 
 enum ReceivedFrame {
-    Settings(frame::Settings),
-    Continue,
-    Done,
+  Settings(Box<frame::Settings>),
+  Continue,
+  Done,
 }
 
 impl<T, B> Connection<T, client::Peer, B>
 where
-    T: AsyncRead + AsyncWrite,
-    B: Buf,
+  T: AsyncRead + AsyncWrite,
+  B: Buf,
 {
-    pub(crate) fn streams(&self) -> &Streams<B, client::Peer> {
-        &self.inner.streams
-    }
+  pub(crate) fn streams(&self) -> &Streams<B, client::Peer> {
+    &self.inner.streams
+  }
 }
 
 impl<T, B> Connection<T, server::Peer, B>
 where
-    T: AsyncRead + AsyncWrite + Unpin,
-    B: Buf,
+  T: AsyncRead + AsyncWrite + Unpin,
+  B: Buf,
 {
-    pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
-        self.inner.streams.next_incoming()
+  pub(crate) fn acknowledge_initial_settings(
+    &mut self,
+    cx: &mut Context<'_>,
+  ) -> Result<(), Error> {
+    let settings = self
+      .codec
+      .take_initial_settings()
+      .ok_or_else(|| Error::library_go_away(Reason::PROTOCOL_ERROR))?;
+    self.inner.settings.recv_settings(
+      settings,
+      &mut self.codec,
+      &mut self.inner.streams,
+    )?;
+    if self.poll_ready(cx)?.is_ready() {
+      let _ = self.codec.flush(cx)?;
+    }
+    Ok(())
+  }
+
+  pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
+    self.inner.streams.next_incoming()
+  }
+
+  // Graceful shutdown only makes sense for server peers.
+  pub fn go_away_gracefully(&mut self) {
+    if self.inner.go_away.is_going_away() {
+      // No reason to start a new one.
+      return;
     }
 
-    // Graceful shutdown only makes sense for server peers.
-    pub fn go_away_gracefully(&mut self) {
-        if self.inner.go_away.is_going_away() {
-            // No reason to start a new one.
-            return;
-        }
+    // According to http://httpwg.org/specs/rfc7540.html#GOAWAY:
+    //
+    // > A server that is attempting to gracefully shut down a connection
+    // > SHOULD send an initial GOAWAY frame with the last stream
+    // > identifier set to 2^31-1 and a NO_ERROR code. This signals to the
+    // > client that a shutdown is imminent and that initiating further
+    // > requests is prohibited. After allowing time for any in-flight
+    // > stream creation (at least one round-trip time), the server can
+    // > send another GOAWAY frame with an updated last stream identifier.
+    // > This ensures that a connection can be cleanly shut down without
+    // > losing requests.
+    self.inner.as_dyn().go_away(StreamId::MAX, Reason::NO_ERROR);
 
-        // According to http://httpwg.org/specs/rfc7540.html#GOAWAY:
-        //
-        // > A server that is attempting to gracefully shut down a connection
-        // > SHOULD send an initial GOAWAY frame with the last stream
-        // > identifier set to 2^31-1 and a NO_ERROR code. This signals to the
-        // > client that a shutdown is imminent and that initiating further
-        // > requests is prohibited. After allowing time for any in-flight
-        // > stream creation (at least one round-trip time), the server can
-        // > send another GOAWAY frame with an updated last stream identifier.
-        // > This ensures that a connection can be cleanly shut down without
-        // > losing requests.
-        self.inner.as_dyn().go_away(StreamId::MAX, Reason::NO_ERROR);
-
-        // We take the advice of waiting 1 RTT literally, and wait
-        // for a pong before proceeding.
-        self.inner.ping_pong.ping_shutdown();
-    }
+    // We take the advice of waiting 1 RTT literally, and wait
+    // for a pong before proceeding.
+    self.inner.ping_pong.ping_shutdown();
+  }
 }
 
 impl<T, P, B> Drop for Connection<T, P, B>
 where
-    P: Peer,
-    B: Buf,
+  P: Peer,
+  B: Buf,
 {
-    fn drop(&mut self) {
-        // Ignore errors as this indicates that the mutex is poisoned.
-        let _ = self.inner.streams.recv_eof(true);
-    }
+  fn drop(&mut self) {
+    // Ignore errors as this indicates that the mutex is poisoned.
+    let _ = self.inner.streams.recv_eof(true);
+  }
 }

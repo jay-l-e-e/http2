@@ -1,9 +1,9 @@
 use super::{
-    store, Buffer, Codec, Config, Counts, Frame, Prioritize, Prioritized, Store, Stream, StreamId,
-    StreamIdOverflow, WindowSize,
+  store, Buffer, Codec, Config, Counts, Frame, Prioritize, Prioritized, Store,
+  Stream, StreamId, StreamIdOverflow, WindowSize,
 };
 use crate::codec::UserError;
-use crate::frame::{self, Priorities, Reason};
+use crate::frame::{self, Reason};
 use crate::proto::{self, Error, Initiator};
 use crate::tracing;
 
@@ -17,659 +17,735 @@ use std::task::{Context, Poll, Waker};
 /// Manages state transitions related to outbound frames.
 #[derive(Debug)]
 pub(super) struct Send {
-    /// Stream identifier to use for next initialized stream.
-    next_stream_id: Result<StreamId, StreamIdOverflow>,
+  /// Stream identifier to use for next initialized stream.
+  next_stream_id: Result<StreamId, StreamIdOverflow>,
 
-    /// Any streams with a higher ID are ignored.
-    ///
-    /// This starts as MAX, but is lowered when a GOAWAY is received.
-    ///
-    /// > After sending a GOAWAY frame, the sender can discard frames for
-    /// > streams initiated by the receiver with identifiers higher than
-    /// > the identified last stream.
-    max_stream_id: StreamId,
+  /// Any streams with a higher ID are ignored.
+  ///
+  /// This starts as MAX, but is lowered when a GOAWAY is received.
+  ///
+  /// > After sending a GOAWAY frame, the sender can discard frames for
+  /// > streams initiated by the receiver with identifiers higher than
+  /// > the identified last stream.
+  max_stream_id: StreamId,
 
-    /// Initial window size of locally initiated streams
-    init_window_sz: WindowSize,
+  /// Initial window size of locally initiated streams
+  init_window_sz: WindowSize,
 
-    /// Prioritization layer
-    prioritize: Prioritize,
+  /// Prioritization layer
+  prioritize: Prioritize,
 
-    is_push_enabled: bool,
+  is_push_enabled: bool,
 
-    /// If extended connect protocol is enabled.
-    is_extended_connect_protocol_enabled: bool,
+  /// If extended connect protocol is enabled.
+  is_extended_connect_protocol_enabled: bool,
 }
 
 /// A value to detect which public API has called `poll_reset`.
 #[derive(Debug)]
 pub(crate) enum PollReset {
-    AwaitingHeaders,
-    Streaming,
+  AwaitingHeaders,
+  Streaming,
 }
 
 impl Send {
-    /// Create a new `Send`
-    pub fn new(config: &Config) -> Self {
-        Send {
-            init_window_sz: config.remote_init_window_sz,
-            max_stream_id: StreamId::MAX,
-            next_stream_id: Ok(config.local_next_stream_id),
-            prioritize: Prioritize::new(config),
-            is_push_enabled: true,
-            is_extended_connect_protocol_enabled: false,
-        }
+  /// Create a new `Send`
+  pub fn new(config: &Config) -> Self {
+    Send {
+      init_window_sz: config.remote_init_window_sz,
+      max_stream_id: StreamId::MAX,
+      next_stream_id: Ok(config.local_next_stream_id),
+      prioritize: Prioritize::new(config),
+      is_push_enabled: true,
+      is_extended_connect_protocol_enabled: false,
+    }
+  }
+
+  /// Returns the initial send window size
+  pub fn init_window_sz(&self) -> WindowSize {
+    self.init_window_sz
+  }
+
+  pub fn commit_stream_id(&mut self, stream_id: StreamId) {
+    debug_assert_eq!(self.next_stream_id.ok(), Some(stream_id));
+    self.next_stream_id = stream_id.next_id();
+  }
+
+  fn check_headers(fields: &http::HeaderMap) -> Result<(), UserError> {
+    // 8.1.2.2. Connection-Specific Header Fields
+    if fields.contains_key(http::header::CONNECTION)
+      || fields.contains_key(http::header::TRANSFER_ENCODING)
+      || fields.contains_key(http::header::UPGRADE)
+      || fields.contains_key("keep-alive")
+      || fields.contains_key("proxy-connection")
+    {
+      tracing::debug!("illegal connection-specific headers found");
+      return Err(UserError::MalformedHeaders);
     }
 
-    /// Returns the initial send window size
-    pub fn init_window_sz(&self) -> WindowSize {
-        self.init_window_sz
+    for value in fields.get_all(http::header::TE) {
+      if !value.as_bytes().eq_ignore_ascii_case(b"trailers") {
+        tracing::debug!("illegal connection-specific headers found");
+        return Err(UserError::MalformedHeaders);
+      }
+    }
+    Ok(())
+  }
+
+  pub fn send_push_promise<B>(
+    &mut self,
+    frame: frame::PushPromise,
+    buffer: &mut Buffer<Frame<B>>,
+    stream: &mut store::Ptr,
+    task: &mut Option<Waker>,
+  ) -> Result<(), UserError> {
+    if !self.is_push_enabled {
+      return Err(UserError::PeerDisabledServerPush);
     }
 
-    pub fn open(&mut self) -> Result<StreamId, UserError> {
-        let stream_id = self.ensure_next_stream_id()?;
-        self.next_stream_id = stream_id.next_id();
-        Ok(stream_id)
+    tracing::trace!(
+      "send_push_promise; frame={:?}; init_window={:?}",
+      frame,
+      self.init_window_sz
+    );
+
+    if !stream.id.is_client_initiated() || stream.state.is_send_closed() {
+      return Err(UserError::UnexpectedFrameType);
     }
 
-    pub fn reserve_local(&mut self) -> Result<StreamId, UserError> {
-        let stream_id = self.ensure_next_stream_id()?;
-        self.next_stream_id = stream_id.next_id();
-        Ok(stream_id)
+    Self::check_headers(frame.fields())?;
+
+    // Queue the frame for sending
+    self
+      .prioritize
+      .queue_frame(frame.into(), buffer, stream, task);
+
+    Ok(())
+  }
+
+  pub fn send_headers<B>(
+    &mut self,
+    headers_frame: frame::Headers,
+    buffer: &mut Buffer<Frame<B>>,
+    stream: &mut store::Ptr,
+    counts: &mut Counts,
+    task: &mut Option<Waker>,
+  ) -> Result<(), UserError> {
+    Self::check_headers(headers_frame.fields())?;
+
+    let end_stream = headers_frame.is_end_stream();
+    let length = stream
+      .send_content_length
+      .validate_headers(&headers_frame)
+      .map_err(|()| UserError::MalformedHeaders)?;
+
+    // Update the state
+    stream.state.send_open(end_stream)?;
+    if stream.send_content_length.check_tunnel(&headers_frame) {
+      stream.content_length = super::stream::ContentLength::Omitted;
+    }
+    stream.send_content_length = length;
+
+    let should_open = counts.peer().is_local_init(headers_frame.stream_id())
+      && !stream.is_pending_push;
+    if should_open {
+      self.prioritize.queue_open(stream);
     }
 
-    fn check_headers(fields: &http::HeaderMap) -> Result<(), UserError> {
-        // 8.1.2.2. Connection-Specific Header Fields
-        if fields.contains_key(http::header::CONNECTION)
-            || fields.contains_key(http::header::TRANSFER_ENCODING)
-            || fields.contains_key(http::header::UPGRADE)
-            || fields.contains_key("keep-alive")
-            || fields.contains_key("proxy-connection")
-        {
-            tracing::debug!("illegal connection-specific headers found");
-            return Err(UserError::MalformedHeaders);
-        } else if let Some(te) = fields.get(http::header::TE) {
-            if te != "trailers" {
-                tracing::debug!("illegal connection-specific headers found");
-                return Err(UserError::MalformedHeaders);
-            }
-        }
-        Ok(())
+    tracing::trace!(
+      "send_headers; frame={:?}; init_window={:?}",
+      headers_frame,
+      self.init_window_sz
+    );
+
+    // Queue the frame for sending
+    //
+    // This call expects that, since new streams are in the open queue, new
+    // streams won't be pushed on pending_send.
+    self
+      .prioritize
+      .queue_frame(headers_frame.into(), buffer, stream, task);
+
+    // Need to notify the connection when pushing onto pending_open since
+    // queue_frame only notifies for pending_send.
+    if should_open {
+      if let Some(task) = task.take() {
+        task.wake();
+      }
     }
 
-    pub fn send_push_promise<B>(
-        &mut self,
-        frame: frame::PushPromise,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-        task: &mut Option<Waker>,
-    ) -> Result<(), UserError> {
-        if !self.is_push_enabled {
-            return Err(UserError::PeerDisabledServerPush);
-        }
+    Ok(())
+  }
 
-        tracing::trace!(
-            "send_push_promise; frame={:?}; init_window={:?}",
-            frame,
-            self.init_window_sz
-        );
+  /// Send interim informational headers (1xx responses) without changing stream state.
+  /// This allows multiple interim informational responses to be sent before the final response.
+  pub fn send_interim_informational_headers<B>(
+    &mut self,
+    frame: frame::Headers,
+    buffer: &mut Buffer<Frame<B>>,
+    stream: &mut store::Ptr,
+    _counts: &mut Counts,
+    task: &mut Option<Waker>,
+  ) -> Result<(), UserError> {
+    tracing::trace!(
+      "send_interim_informational_headers; frame={:?}; stream_id={:?}",
+      frame,
+      frame.stream_id()
+    );
 
-        Self::check_headers(frame.fields())?;
-
-        // Queue the frame for sending
-        self.prioritize
-            .queue_frame(frame.into(), buffer, stream, task);
-
-        Ok(())
+    if !stream.state.check_awaiting_response() {
+      return Err(UserError::UnexpectedFrameType);
     }
 
-    pub fn send_headers<B>(
-        &mut self,
-        frame: frame::Headers,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-        counts: &mut Counts,
-        task: &mut Option<Waker>,
-    ) -> Result<(), UserError> {
-        self.send_priority_and_headers(None, frame, buffer, stream, counts, task)
-    }
+    // Validate headers
+    Self::check_headers(frame.fields())?;
+    stream
+      .send_content_length
+      .validate_headers(&frame)
+      .map_err(|()| UserError::MalformedHeaders)?;
 
-    pub fn send_priority_and_headers<B>(
-        &mut self,
-        priority_frame: Option<Priorities>,
-        headers_frame: frame::Headers,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-        counts: &mut Counts,
-        task: &mut Option<Waker>,
-    ) -> Result<(), UserError> {
-        Self::check_headers(headers_frame.fields())?;
-
-        let end_stream = headers_frame.is_end_stream();
-
-        // Update the state
-        stream.state.send_open(end_stream)?;
-
-        let mut pending_open = false;
-        if counts.peer().is_local_init(headers_frame.stream_id()) && !stream.is_pending_push {
-            self.prioritize.queue_open(stream);
-            pending_open = true;
-        }
-
-        // Queue the priority frame if it exists
-        if let Some(priority_frames) = priority_frame {
-            for priority_frame in priority_frames {
-                tracing::trace!(
-                    "send_priority; frame={:?}; init_window={:?}",
-                    priority_frame,
-                    self.init_window_sz
-                );
-
-                self.prioritize
-                    .queue_frame(priority_frame.into(), buffer, stream, task);
-            }
-        }
-
-        tracing::trace!(
-            "send_headers; frame={:?}; init_window={:?}",
-            headers_frame,
-            self.init_window_sz
-        );
-
-        // Queue the frame for sending
-        //
-        // This call expects that, since new streams are in the open queue, new
-        // streams won't be pushed on pending_send.
-        self.prioritize
-            .queue_frame(headers_frame.into(), buffer, stream, task);
-
-        // Need to notify the connection when pushing onto pending_open since
-        // queue_frame only notifies for pending_send.
-        if pending_open {
-            if let Some(task) = task.take() {
-                task.wake();
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Send interim informational headers (1xx responses) without changing stream state.
-    /// This allows multiple interim informational responses to be sent before the final response.
-    pub fn send_interim_informational_headers<B>(
-        &mut self,
-        frame: frame::Headers,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-        _counts: &mut Counts,
-        task: &mut Option<Waker>,
-    ) -> Result<(), UserError> {
-        tracing::trace!(
-            "send_interim_informational_headers; frame={:?}; stream_id={:?}",
-            frame,
-            frame.stream_id()
-        );
-
-        // Validate headers
-        Self::check_headers(frame.fields())?;
-
-        debug_assert!(frame.is_informational(),
+    debug_assert!(frame.is_informational(),
             "Frame must be informational (1xx status code) at this point. Validation should happen at the public API boundary.");
-        debug_assert!(!frame.is_end_stream(),
+    debug_assert!(!frame.is_end_stream(),
             "Informational frames must not have end_stream flag set. Validation should happen at the internal send informational header streams.");
 
-        // Queue the frame for sending WITHOUT changing stream state
-        // This is the key difference from send_headers - we don't call stream.state.send_open()
-        self.prioritize
-            .queue_frame(frame.into(), buffer, stream, task);
+    // Queue the frame for sending WITHOUT changing stream state
+    // This is the key difference from send_headers - we don't call stream.state.send_open()
+    self
+      .prioritize
+      .queue_frame(frame.into(), buffer, stream, task);
 
-        Ok(())
-    }
+    Ok(())
+  }
 
-    /// Send an explicit RST_STREAM frame
-    pub fn send_reset<B>(
-        &mut self,
-        reason: Reason,
-        initiator: Initiator,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-        counts: &mut Counts,
-        task: &mut Option<Waker>,
-    ) {
-        let is_reset = stream.state.is_reset();
-        let is_closed = stream.state.is_closed();
-        let is_empty = stream.pending_send.is_empty();
-        #[cfg(feature = "tracing")]
-        let stream_id = stream.id;
+  /// Send an explicit RST_STREAM frame
+  pub fn send_reset<B>(
+    &mut self,
+    reason: Reason,
+    initiator: Initiator,
+    buffer: &mut Buffer<Frame<B>>,
+    stream: &mut store::Ptr,
+    counts: &mut Counts,
+    task: &mut Option<Waker>,
+  ) {
+    let is_reset = stream.state.is_reset();
+    let is_closed = stream.state.is_closed();
+    let is_empty = stream.pending_send.is_empty();
+    #[cfg(feature = "tracing")]
+    let stream_id = stream.id;
 
-        tracing::trace!(
-            "send_reset(..., reason={:?}, initiator={:?}, stream={:?}, ..., \
+    tracing::trace!(
+      "send_reset(..., reason={:?}, initiator={:?}, stream={:?}, ..., \
              is_reset={:?}; is_closed={:?}; pending_send.is_empty={:?}; \
              state={:?} \
              ",
-            reason,
-            initiator,
-            stream_id,
-            is_reset,
-            is_closed,
-            is_empty,
-            stream.state
-        );
+      reason,
+      initiator,
+      stream_id,
+      is_reset,
+      is_closed,
+      is_empty,
+      stream.state
+    );
 
-        if is_reset {
-            // Don't double reset
-            tracing::trace!(
-                " -> not sending RST_STREAM ({:?} is already reset)",
-                stream_id
-            );
-            return;
-        }
+    if is_reset {
+      // Don't double reset
+      tracing::trace!(
+        " -> not sending RST_STREAM ({:?} is already reset)",
+        stream_id
+      );
+      return;
+    }
 
-        // Transition the state to reset no matter what.
-        stream.set_reset(reason, initiator);
+    // Transition the state to reset no matter what.
+    stream.set_reset(reason, initiator);
 
-        // If closed AND the send queue is flushed, then the stream cannot be
-        // reset explicitly, either. Implicit resets can still be queued.
-        if is_closed && is_empty {
-            tracing::trace!(
-                " -> not sending explicit RST_STREAM ({:?} was closed \
+    // If closed AND the send queue is flushed, then the stream cannot be
+    // reset explicitly, either. Implicit resets can still be queued.
+    if is_closed && is_empty && stream.buffered_send_data == 0 {
+      tracing::trace!(
+        " -> not sending explicit RST_STREAM ({:?} was closed \
                  and send queue was flushed)",
-                stream_id
-            );
-            return;
-        }
-
-        // If the stream hasn't been opened yet (its initial HEADERS are still
-        // sitting in `pending_open`/`pending_send`), clearing the queue would
-        // drop those HEADERS and let a RST_STREAM become the first frame on an
-        // idle stream. HTTP/2 forbids that: §5.1 allows only HEADERS/PRIORITY
-        // on idle streams and §6.4 says RST_STREAM on idle is a PROTOCOL_ERROR.
-        // Keep the queued HEADERS so the stream opens, then send the reset
-        // immediately after.
-        if !stream.is_pending_open {
-            // Otherwise, drop any buffered DATA/HEADERS and only send the
-            // reset.
-            //
-            // Note that we don't call `self.recv_err` because we want to enqueue
-            // the reset frame before transitioning the stream inside
-            // `reclaim_all_capacity`.
-            self.prioritize.clear_queue(buffer, stream);
-        }
-
-        let frame = frame::Reset::new(stream.id, reason);
-
-        tracing::trace!("send_reset -- queueing; frame={:?}", frame);
-        self.prioritize
-            .queue_frame(frame.into(), buffer, stream, task);
-        self.prioritize.reclaim_all_capacity(stream, counts);
+        stream_id
+      );
+      return;
     }
 
-    pub fn schedule_implicit_reset(
-        &mut self,
-        stream: &mut store::Ptr,
-        reason: Reason,
-        counts: &mut Counts,
-        task: &mut Option<Waker>,
-    ) {
-        if stream.state.is_closed() {
-            // Stream is already closed, nothing more to do
-            return;
-        }
-
-        stream.state.set_scheduled_reset(reason);
-
-        self.prioritize.reclaim_reserved_capacity(stream, counts);
-        self.prioritize.schedule_send(stream, task);
-    }
-
-    pub fn send_data<B>(
-        &mut self,
-        frame: frame::Data<B>,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-        counts: &mut Counts,
-        task: &mut Option<Waker>,
-    ) -> Result<(), UserError>
-    where
-        B: Buf,
+    // If the stream hasn't been opened yet (its initial HEADERS are still
+    // sitting in `pending_open`/`pending_send`), clearing the queue would
+    // drop those HEADERS and let a RST_STREAM become the first frame on an
+    // idle stream. HTTP/2 forbids that: §5.1 allows only HEADERS/PRIORITY
+    // on idle streams and §6.4 says RST_STREAM on idle is a PROTOCOL_ERROR.
+    // Keep the queued HEADERS so the stream opens, then send the reset
+    // immediately after.
+    if stream.check_reset_suppressed(reason, counts.can_inc_num_send_streams())
     {
-        self.prioritize
-            .send_data(frame, buffer, stream, counts, task)
+      self.handle_error(buffer, stream, counts);
+      return;
     }
-
-    pub fn send_trailers<B>(
-        &mut self,
-        frame: frame::Headers,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-        counts: &mut Counts,
-        task: &mut Option<Waker>,
-    ) -> Result<(), UserError> {
-        // TODO: Should this logic be moved into state.rs?
-        if !stream.state.is_send_streaming() {
-            return Err(UserError::UnexpectedFrameType);
+    if stream.check_unopened_request() {
+      let mut pending = super::buffer::Deque::new();
+      while let Some(frame) = stream.pending_send.pop_front(buffer) {
+        let is_header = matches!(frame, Frame::Headers(_));
+        pending.push_back(buffer, frame);
+        if is_header {
+          break;
         }
-
-        stream.state.send_close();
-
-        tracing::trace!("send_trailers -- queuing; frame={:?}", frame);
-        self.prioritize
-            .queue_frame(frame.into(), buffer, stream, task);
-
-        // Release any excess capacity
-        self.prioritize.reserve_capacity(0, stream, counts);
-
-        Ok(())
+      }
+      self.prioritize.clear_queue(buffer, stream, counts);
+      stream.pending_send = pending;
+    } else {
+      // Otherwise, drop any buffered DATA/HEADERS and only send the
+      // reset.
+      //
+      // Note that we don't call `self.recv_err` because we want to enqueue
+      // the reset frame before transitioning the stream inside
+      // `reclaim_all_capacity`.
+      self.prioritize.clear_queue(buffer, stream, counts);
     }
 
-    pub fn poll_complete<T, B>(
-        &mut self,
-        cx: &mut Context,
-        buffer: &mut Buffer<Frame<B>>,
-        store: &mut Store,
-        counts: &mut Counts,
-        dst: &mut Codec<T, Prioritized<B>>,
-    ) -> Poll<io::Result<()>>
-    where
-        T: AsyncWrite + Unpin,
-        B: Buf,
+    let frame = frame::Reset::new(stream.id, reason);
+
+    tracing::trace!("send_reset -- queueing; frame={:?}", frame);
+    self
+      .prioritize
+      .queue_frame(frame.into(), buffer, stream, task);
+    self.prioritize.reclaim_all_capacity(stream, counts);
+  }
+
+  pub fn schedule_implicit_reset(
+    &mut self,
+    stream: &mut store::Ptr,
+    reason: Reason,
+    counts: &mut Counts,
+    task: &mut Option<Waker>,
+  ) {
+    if stream.state.is_closed() {
+      // Stream is already closed, nothing more to do
+      return;
+    }
+
+    if stream.check_unopened_request() {
+      self.prioritize.cancel_open(stream);
+      stream.notify_send();
+    }
+    stream.state.set_scheduled_reset(reason);
+
+    self.prioritize.reclaim_reserved_capacity(stream, counts);
+    self.prioritize.schedule_send(stream, task);
+  }
+
+  pub fn send_data<B>(
+    &mut self,
+    frame: frame::Data<B>,
+    buffer: &mut Buffer<Frame<B>>,
+    stream: &mut store::Ptr,
+    counts: &mut Counts,
+    task: &mut Option<Waker>,
+  ) -> Result<(), UserError>
+  where
+    B: Buf,
+  {
+    self
+      .prioritize
+      .send_data(frame, buffer, stream, counts, task)
+  }
+
+  pub fn send_trailers<B>(
+    &mut self,
+    frame: frame::Headers,
+    buffer: &mut Buffer<Frame<B>>,
+    stream: &mut store::Ptr,
+    counts: &mut Counts,
+    task: &mut Option<Waker>,
+  ) -> Result<(), UserError> {
+    // TODO: Should this logic be moved into state.rs?
+    if !stream.state.is_send_streaming() {
+      return Err(UserError::UnexpectedFrameType);
+    }
+
+    Self::check_headers(frame.fields())?;
+    if frame.check_invalid_trailers()
+      || stream.send_content_length.ensure_complete().is_err()
     {
-        self.prioritize
-            .poll_complete(cx, buffer, store, counts, dst)
+      return Err(UserError::MalformedHeaders);
     }
 
-    /// Request capacity to send data
-    pub fn reserve_capacity(
-        &mut self,
-        capacity: WindowSize,
-        stream: &mut store::Ptr,
-        counts: &mut Counts,
+    stream.state.send_close();
+
+    tracing::trace!("send_trailers -- queuing; frame={:?}", frame);
+    self
+      .prioritize
+      .queue_frame(frame.into(), buffer, stream, task);
+
+    // Release any excess capacity
+    self.prioritize.reserve_capacity(0, stream, counts, task);
+
+    Ok(())
+  }
+
+  pub fn poll_complete<T, B>(
+    &mut self,
+    cx: &mut Context,
+    buffer: &mut Buffer<Frame<B>>,
+    store: &mut Store,
+    counts: &mut Counts,
+    dst: &mut Codec<T, Prioritized<B>>,
+  ) -> Poll<io::Result<()>>
+  where
+    T: AsyncWrite + Unpin,
+    B: Buf,
+  {
+    self
+      .prioritize
+      .poll_complete(cx, buffer, store, counts, dst)
+  }
+
+  /// Request capacity to send data
+  pub fn reserve_capacity(
+    &mut self,
+    capacity: usize,
+    stream: &mut store::Ptr,
+    counts: &mut Counts,
+    task: &mut Option<Waker>,
+  ) {
+    self
+      .prioritize
+      .reserve_capacity(capacity, stream, counts, task)
+  }
+
+  pub fn poll_capacity(
+    &mut self,
+    cx: &Context,
+    stream: &mut store::Ptr,
+  ) -> Poll<Option<Result<WindowSize, UserError>>> {
+    if !stream.state.is_send_streaming() {
+      return Poll::Ready(None);
+    }
+
+    if !stream.has_more_send_capacity {
+      stream.wait_send(cx);
+      return Poll::Pending;
+    }
+
+    stream.has_more_send_capacity = false;
+
+    let capacity = self.capacity(stream);
+
+    // If capacity has been reduced to zero, for example due to a race
+    // with a SETTINGS frame, return Pending instead of Ready(Ok(0)).
+    if capacity == 0 {
+      stream.wait_send(cx);
+      return Poll::Pending;
+    }
+
+    Poll::Ready(Some(Ok(capacity)))
+  }
+
+  /// Current available stream send capacity
+  pub fn capacity(&self, stream: &mut store::Ptr) -> WindowSize {
+    stream.capacity(self.prioritize.max_buffer_size())
+  }
+
+  pub fn poll_reset(
+    &self,
+    cx: &Context,
+    stream: &mut Stream,
+    mode: PollReset,
+  ) -> Poll<Result<Reason, crate::Error>> {
+    match stream.state.ensure_reason(mode)? {
+      Some(reason) => Poll::Ready(Ok(reason)),
+      None => {
+        stream.wait_send(cx);
+        Poll::Pending
+      }
+    }
+  }
+
+  pub fn recv_connection_window_update(
+    &mut self,
+    frame: frame::WindowUpdate,
+    store: &mut Store,
+    counts: &mut Counts,
+  ) -> Result<(), Reason> {
+    self.prioritize.recv_connection_window_update(
+      frame.size_increment(),
+      store,
+      counts,
+    )
+  }
+
+  pub fn recv_stream_window_update<B>(
+    &mut self,
+    sz: WindowSize,
+    buffer: &mut Buffer<Frame<B>>,
+    stream: &mut store::Ptr,
+    counts: &mut Counts,
+    task: &mut Option<Waker>,
+  ) -> Result<(), Reason> {
+    if sz == 0 {
+      return Err(Reason::PROTOCOL_ERROR);
+    }
+    if let Err(e) = self.prioritize.recv_stream_window_update(sz, stream) {
+      tracing::debug!("recv_stream_window_update !!; err={:?}", e);
+
+      self.send_reset(
+        Reason::FLOW_CONTROL_ERROR,
+        Initiator::Library,
+        buffer,
+        stream,
+        counts,
+        task,
+      );
+
+      return Err(e);
+    }
+
+    Ok(())
+  }
+
+  pub(super) fn check_in_flight(&self, stream: &Stream) -> bool {
+    stream.id <= self.max_stream_id && !stream.check_awaiting_initiation()
+  }
+
+  pub(super) fn recv_go_away<B>(
+    &mut self,
+    last_stream_id: StreamId,
+    buffer: &mut Buffer<Frame<B>>,
+    store: &mut Store,
+    counts: &mut Counts,
+  ) -> Result<(), Error> {
+    if last_stream_id > self.max_stream_id {
+      // The remote endpoint sent a `GOAWAY` frame indicating a stream
+      // that we never sent, or that we have already terminated on account
+      // of previous `GOAWAY` frame. In either case, that is illegal.
+      // (When sending multiple `GOAWAY`s, "Endpoints MUST NOT increase
+      // the value they send in the last stream identifier, since the
+      // peers might already have retried unprocessed requests on another
+      // connection.")
+      proto_err!(conn:
+          "recv_go_away: last_stream_id ({:?}) > max_stream_id ({:?})",
+          last_stream_id, self.max_stream_id,
+      );
+      return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+    }
+
+    self.max_stream_id = last_stream_id;
+    self
+      .prioritize
+      .cancel_pending_promises(buffer, store, counts);
+    Ok(())
+  }
+
+  pub fn close_pending_open<B>(
+    &mut self,
+    buffer: &mut Buffer<Frame<B>>,
+    store: &mut Store,
+    counts: &mut Counts,
+    last_stream_id: Option<StreamId>,
+    mut close: impl FnMut(&mut Stream),
+  ) {
+    let mut pending = self.prioritize.take_pending_open();
+    while let Some(mut stream) = pending.pop(store) {
+      if matches!(last_stream_id, Some(last) if stream.id.is_server_initiated() && stream.id <= last)
+      {
+        self.prioritize.queue_open(&mut stream);
+        continue;
+      }
+      counts.transition(stream, |counts, stream| {
+        close(stream);
+        self.handle_error(buffer, stream, counts);
+      });
+    }
+  }
+
+  pub fn handle_error<B>(
+    &mut self,
+    buffer: &mut Buffer<Frame<B>>,
+    stream: &mut store::Ptr,
+    counts: &mut Counts,
+  ) {
+    // Clear all pending outbound frames
+    self.prioritize.cancel_open(stream);
+    self.prioritize.clear_queue(buffer, stream, counts);
+    self.prioritize.reclaim_all_capacity(stream, counts);
+  }
+
+  pub fn apply_remote_settings<B>(
+    &mut self,
+    settings: &frame::Settings,
+    buffer: &mut Buffer<Frame<B>>,
+    store: &mut Store,
+    counts: &mut Counts,
+    task: &mut Option<Waker>,
+  ) -> Result<(), Error> {
+    if settings.check_invalid_peer_settings(
+      counts.peer().is_server(),
+      self.is_extended_connect_protocol_enabled,
     ) {
-        self.prioritize.reserve_capacity(capacity, stream, counts)
+      return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+    }
+    if let Some(val) = settings.is_extended_connect_protocol_enabled() {
+      self.is_extended_connect_protocol_enabled = val;
     }
 
-    pub fn poll_capacity(
-        &mut self,
-        cx: &Context,
-        stream: &mut store::Ptr,
-    ) -> Poll<Option<Result<WindowSize, UserError>>> {
-        if !stream.state.is_send_streaming() {
-            return Poll::Ready(None);
-        }
+    // Applies an update to the remote endpoint's initial window size.
+    //
+    // Per RFC 7540 §6.9.2:
+    //
+    // In addition to changing the flow-control window for streams that are
+    // not yet active, a SETTINGS frame can alter the initial flow-control
+    // window size for streams with active flow-control windows (that is,
+    // streams in the "open" or "half-closed (remote)" state). When the
+    // value of SETTINGS_INITIAL_WINDOW_SIZE changes, a receiver MUST adjust
+    // the size of all stream flow-control windows that it maintains by the
+    // difference between the new value and the old value.
+    //
+    // A change to `SETTINGS_INITIAL_WINDOW_SIZE` can cause the available
+    // space in a flow-control window to become negative. A sender MUST
+    // track the negative flow-control window and MUST NOT send new
+    // flow-controlled frames until it receives WINDOW_UPDATE frames that
+    // cause the flow-control window to become positive.
+    for val in settings.initial_window_sizes() {
+      let old_val = self.init_window_sz;
+      self.init_window_sz = val;
 
-        if !stream.send_capacity_inc {
-            stream.wait_send(cx);
-            return Poll::Pending;
-        }
+      match val.cmp(&old_val) {
+        Ordering::Less => {
+          // We must decrease the (remote) window on every open stream.
+          let dec = old_val - val;
+          tracing::trace!("decrementing all windows; dec={}", dec);
 
-        stream.send_capacity_inc = false;
+          let mut total_reclaimed = 0;
+          store.try_for_each(|mut stream| {
+            let stream = &mut *stream;
 
-        let capacity = self.capacity(stream);
+            if stream.state.is_send_closed() && stream.buffered_send_data == 0 {
+              tracing::trace!(
+                "skipping send-closed stream; id={:?}; flow={:?}",
+                stream.id,
+                stream.send_flow
+              );
 
-        // If capacity has been reduced to zero, for example due to a race
-        // with a SETTINGS frame, return Pending instead of Ready(Ok(0)).
-        if capacity == 0 {
-            stream.wait_send(cx);
-            return Poll::Pending;
-        }
-
-        Poll::Ready(Some(Ok(capacity)))
-    }
-
-    /// Current available stream send capacity
-    pub fn capacity(&self, stream: &mut store::Ptr) -> WindowSize {
-        stream.capacity(self.prioritize.max_buffer_size())
-    }
-
-    pub fn poll_reset(
-        &self,
-        cx: &Context,
-        stream: &mut Stream,
-        mode: PollReset,
-    ) -> Poll<Result<Reason, crate::Error>> {
-        match stream.state.ensure_reason(mode)? {
-            Some(reason) => Poll::Ready(Ok(reason)),
-            None => {
-                stream.wait_send(cx);
-                Poll::Pending
+              return Ok(());
             }
-        }
-    }
 
-    pub fn recv_connection_window_update(
-        &mut self,
-        frame: frame::WindowUpdate,
-        store: &mut Store,
-        counts: &mut Counts,
-    ) -> Result<(), Reason> {
-        self.prioritize
-            .recv_connection_window_update(frame.size_increment(), store, counts)
-    }
-
-    pub fn recv_stream_window_update<B>(
-        &mut self,
-        sz: WindowSize,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-        counts: &mut Counts,
-        task: &mut Option<Waker>,
-    ) -> Result<(), Reason> {
-        if let Err(e) = self.prioritize.recv_stream_window_update(sz, stream) {
-            tracing::debug!("recv_stream_window_update !!; err={:?}", e);
-
-            self.send_reset(
-                Reason::FLOW_CONTROL_ERROR,
-                Initiator::Library,
-                buffer,
-                stream,
-                counts,
-                task,
+            tracing::trace!(
+              "decrementing stream window; id={:?}; decr={}; flow={:?}",
+              stream.id,
+              dec,
+              stream.send_flow
             );
 
-            return Err(e);
-        }
+            // TODO: this decrement can underflow based on received frames!
+            stream
+              .send_flow
+              .dec_send_window(dec)
+              .map_err(proto::Error::library_go_away)?;
 
-        Ok(())
-    }
+            // It's possible that decreasing the window causes
+            // `window_size` (the stream-specific window) to fall below
+            // `available` (the portion of the connection-level window
+            // that we have allocated to the stream).
+            // In this case, we should take that excess allocation away
+            // and reassign it to other streams.
+            let window_size = stream.send_flow.window_size();
+            let available = stream.send_flow.available().as_size();
+            let _reclaimed = if available > window_size {
+              // Drop down to `window_size`.
+              let reclaim = available - window_size;
+              stream
+                .send_flow
+                .claim_capacity(reclaim)
+                .map_err(proto::Error::library_go_away)?;
+              total_reclaimed += reclaim;
+              reclaim
+            } else {
+              0
+            };
 
-    pub(super) fn recv_go_away(&mut self, last_stream_id: StreamId) -> Result<(), Error> {
-        if last_stream_id > self.max_stream_id {
-            // The remote endpoint sent a `GOAWAY` frame indicating a stream
-            // that we never sent, or that we have already terminated on account
-            // of previous `GOAWAY` frame. In either case, that is illegal.
-            // (When sending multiple `GOAWAY`s, "Endpoints MUST NOT increase
-            // the value they send in the last stream identifier, since the
-            // peers might already have retried unprocessed requests on another
-            // connection.")
-            proto_err!(conn:
-                "recv_go_away: last_stream_id ({:?}) > max_stream_id ({:?})",
-                last_stream_id, self.max_stream_id,
+            tracing::trace!(
+              "decremented stream window; id={:?}; decr={}; reclaimed={}; flow={:?}",
+              stream.id,
+              dec,
+              _reclaimed,
+              stream.send_flow
             );
-            return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+
+            // TODO: Should this notify the producer when the capacity
+            // of a stream is reduced? Maybe it should if the capacity
+            // is reduced to zero, allowing the producer to stop work.
+
+            Ok::<_, proto::Error>(())
+          })?;
+
+          self.prioritize.assign_connection_capacity(
+            total_reclaimed,
+            store,
+            counts,
+          );
         }
+        Ordering::Greater => {
+          let inc = val - old_val;
 
-        self.max_stream_id = last_stream_id;
-        Ok(())
-    }
-
-    pub fn handle_error<B>(
-        &mut self,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-        counts: &mut Counts,
-    ) {
-        // Clear all pending outbound frames
-        self.prioritize.clear_queue(buffer, stream);
-        self.prioritize.reclaim_all_capacity(stream, counts);
-    }
-
-    pub fn apply_remote_settings<B>(
-        &mut self,
-        settings: &frame::Settings,
-        buffer: &mut Buffer<Frame<B>>,
-        store: &mut Store,
-        counts: &mut Counts,
-        task: &mut Option<Waker>,
-    ) -> Result<(), Error> {
-        if let Some(val) = settings.is_extended_connect_protocol_enabled() {
-            self.is_extended_connect_protocol_enabled = val;
+          store.try_for_each(|mut stream| {
+            self
+              .recv_stream_window_update(inc, buffer, &mut stream, counts, task)
+              .map_err(Error::library_go_away)
+          })?;
         }
-
-        // Applies an update to the remote endpoint's initial window size.
-        //
-        // Per RFC 7540 §6.9.2:
-        //
-        // In addition to changing the flow-control window for streams that are
-        // not yet active, a SETTINGS frame can alter the initial flow-control
-        // window size for streams with active flow-control windows (that is,
-        // streams in the "open" or "half-closed (remote)" state). When the
-        // value of SETTINGS_INITIAL_WINDOW_SIZE changes, a receiver MUST adjust
-        // the size of all stream flow-control windows that it maintains by the
-        // difference between the new value and the old value.
-        //
-        // A change to `SETTINGS_INITIAL_WINDOW_SIZE` can cause the available
-        // space in a flow-control window to become negative. A sender MUST
-        // track the negative flow-control window and MUST NOT send new
-        // flow-controlled frames until it receives WINDOW_UPDATE frames that
-        // cause the flow-control window to become positive.
-        if let Some(val) = settings.initial_window_size() {
-            let old_val = self.init_window_sz;
-            self.init_window_sz = val;
-
-            match val.cmp(&old_val) {
-                Ordering::Less => {
-                    // We must decrease the (remote) window on every open stream.
-                    let dec = old_val - val;
-                    tracing::trace!("decrementing all windows; dec={}", dec);
-
-                    let mut total_reclaimed = 0;
-                    store.try_for_each(|mut stream| {
-                        let stream = &mut *stream;
-
-                        if stream.state.is_send_closed() && stream.buffered_send_data == 0 {
-                            tracing::trace!(
-                                "skipping send-closed stream; id={:?}; flow={:?}",
-                                stream.id,
-                                stream.send_flow
-                            );
-
-                            return Ok(());
-                        }
-
-                        tracing::trace!(
-                            "decrementing stream window; id={:?}; decr={}; flow={:?}",
-                            stream.id,
-                            dec,
-                            stream.send_flow
-                        );
-
-                        // TODO: this decrement can underflow based on received frames!
-                        stream
-                            .send_flow
-                            .dec_send_window(dec)
-                            .map_err(proto::Error::library_go_away)?;
-
-                        // It's possible that decreasing the window causes
-                        // `window_size` (the stream-specific window) to fall below
-                        // `available` (the portion of the connection-level window
-                        // that we have allocated to the stream).
-                        // In this case, we should take that excess allocation away
-                        // and reassign it to other streams.
-                        let window_size = stream.send_flow.window_size();
-                        let available = stream.send_flow.available().as_size();
-                        let _reclaimed = if available > window_size {
-                            // Drop down to `window_size`.
-                            let reclaim = available - window_size;
-                            stream
-                                .send_flow
-                                .claim_capacity(reclaim)
-                                .map_err(proto::Error::library_go_away)?;
-                            total_reclaimed += reclaim;
-                            reclaim
-                        } else {
-                            0
-                        };
-
-                        tracing::trace!(
-                            "decremented stream window; id={:?}; decr={}; reclaimed={}; flow={:?}",
-                            stream.id,
-                            dec,
-                            _reclaimed,
-                            stream.send_flow
-                        );
-
-                        // TODO: Should this notify the producer when the capacity
-                        // of a stream is reduced? Maybe it should if the capacity
-                        // is reduced to zero, allowing the producer to stop work.
-
-                        Ok::<_, proto::Error>(())
-                    })?;
-
-                    self.prioritize
-                        .assign_connection_capacity(total_reclaimed, store, counts);
-                }
-                Ordering::Greater => {
-                    let inc = val - old_val;
-
-                    store.try_for_each(|mut stream| {
-                        self.recv_stream_window_update(inc, buffer, &mut stream, counts, task)
-                            .map_err(Error::library_go_away)
-                    })?;
-                }
-                Ordering::Equal => (),
-            }
-        }
-
-        if let Some(val) = settings.is_push_enabled() {
-            self.is_push_enabled = val
-        }
-
-        Ok(())
+        Ordering::Equal => (),
+      }
     }
 
-    pub fn clear_queues(&mut self, store: &mut Store, counts: &mut Counts) {
-        self.prioritize.clear_pending_capacity(store, counts);
-        self.prioritize.clear_pending_send(store, counts);
-        self.prioritize.clear_pending_open(store, counts);
+    if let Some(val) = settings.is_push_enabled() {
+      self.is_push_enabled = val;
+      if !val {
+        self
+          .prioritize
+          .cancel_pending_promises(buffer, store, counts);
+      }
     }
 
-    pub fn ensure_not_idle(&self, id: StreamId) -> Result<(), Reason> {
-        if let Ok(next) = self.next_stream_id {
-            if id >= next {
-                return Err(Reason::PROTOCOL_ERROR);
-            }
-        }
-        // if next_stream_id is overflowed, that's ok.
+    Ok(())
+  }
 
-        Ok(())
-    }
+  pub fn clear_queues(&mut self, store: &mut Store, counts: &mut Counts) {
+    self.prioritize.clear_pending_capacity(store, counts);
+    self.prioritize.clear_pending_send(store, counts);
+    self.prioritize.clear_pending_open(store, counts);
+  }
 
-    pub fn ensure_next_stream_id(&self) -> Result<StreamId, UserError> {
-        self.next_stream_id
-            .map_err(|_| UserError::OverflowedStreamId)
+  pub fn ensure_not_idle(&self, id: StreamId) -> Result<(), Reason> {
+    if let Ok(next) = self.next_stream_id {
+      // Peer::is_local_init should have been called beforehand
+      debug_assert_eq!(id.is_server_initiated(), next.is_server_initiated());
+      if id >= next {
+        return Err(Reason::PROTOCOL_ERROR);
+      }
     }
+    // if next_stream_id is overflowed, that's ok.
 
-    pub fn may_have_created_stream(&self, id: StreamId) -> bool {
-        if let Ok(next_id) = self.next_stream_id {
-            // Peer::is_local_init should have been called beforehand
-            debug_assert_eq!(id.is_server_initiated(), next_id.is_server_initiated(),);
-            id < next_id
-        } else {
-            true
-        }
-    }
+    Ok(())
+  }
 
-    pub(super) fn maybe_reset_next_stream_id(&mut self, id: StreamId) {
-        if let Ok(next_id) = self.next_stream_id {
-            // Peer::is_local_init should have been called beforehand
-            debug_assert_eq!(id.is_server_initiated(), next_id.is_server_initiated());
-            if id >= next_id {
-                self.next_stream_id = id.next_id();
-            }
-        }
-    }
+  pub fn ensure_next_stream_id(&self) -> Result<StreamId, UserError> {
+    self
+      .next_stream_id
+      .map_err(|_| UserError::OverflowedStreamId)
+  }
 
-    pub(crate) fn is_extended_connect_protocol_enabled(&self) -> bool {
-        self.is_extended_connect_protocol_enabled
+  pub fn may_have_created_stream(&self, id: StreamId) -> bool {
+    if let Ok(next_id) = self.next_stream_id {
+      // Peer::is_local_init should have been called beforehand
+      debug_assert_eq!(id.is_server_initiated(), next_id.is_server_initiated(),);
+      id < next_id
+    } else {
+      true
     }
+  }
+
+  pub(crate) fn is_extended_connect_protocol_enabled(&self) -> bool {
+    self.is_extended_connect_protocol_enabled
+  }
 }

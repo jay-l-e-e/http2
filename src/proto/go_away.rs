@@ -80,6 +80,10 @@ impl GoAway {
         self.go_away(f);
     }
 
+    pub fn close_without_go_away(&mut self) {
+        self.close_now = true;
+    }
+
     pub fn go_away_from_user(&mut self, f: frame::GoAway) {
         self.is_user_initiated = true;
         self.go_away_now(f);

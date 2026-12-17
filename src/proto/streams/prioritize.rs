@@ -10,9 +10,10 @@ use crate::tracing;
 
 use bytes::buf::Take;
 use std::{
-    cmp::{self, Ordering},
-    fmt, io, mem,
-    task::{Context, Poll, Waker},
+  cmp::{self, Ordering},
+  collections::BTreeMap,
+  fmt, io, mem,
+  task::{Context, Poll, Waker},
 };
 
 /// # Warning
@@ -26,927 +27,1151 @@ use std::{
 /// idle stream is opened first.
 #[derive(Debug)]
 pub(super) struct Prioritize {
-    /// Queue of streams waiting for socket capacity to send a frame.
-    pending_send: store::Queue<stream::NextSend>,
+  /// Queue of streams waiting for socket capacity to send a frame.
+  pending_send: store::Queue<stream::NextSend>,
 
-    /// Queue of streams waiting for window capacity to produce data.
-    pending_capacity: store::Queue<stream::NextSendCapacity>,
+  /// Queue of streams waiting for window capacity to produce data.
+  pending_capacity: store::Queue<stream::NextSendCapacity>,
 
-    /// Streams waiting for capacity due to max concurrency
-    ///
-    /// The `SendRequest` handle is `Clone`. This enables initiating requests
-    /// from many tasks. However, offering this capability while supporting
-    /// backpressure at some level is tricky. If there are many `SendRequest`
-    /// handles and a single stream becomes available, which handle gets
-    /// assigned that stream? Maybe that handle is no longer ready to send a
-    /// request.
-    ///
-    /// The strategy used is to allow each `SendRequest` handle one buffered
-    /// request. A `SendRequest` handle is ready to send a request if it has no
-    /// associated buffered requests. This is the same strategy as `mpsc` in the
-    /// futures library.
-    pending_open: store::Queue<stream::NextOpen>,
+  /// Streams waiting for capacity due to max concurrency
+  ///
+  /// The `SendRequest` handle is `Clone`. This enables initiating requests
+  /// from many tasks. However, offering this capability while supporting
+  /// backpressure at some level is tricky. If there are many `SendRequest`
+  /// handles and a single stream becomes available, which handle gets
+  /// assigned that stream? Maybe that handle is no longer ready to send a
+  /// request.
+  ///
+  /// The strategy used is to allow each `SendRequest` handle one buffered
+  /// request. A `SendRequest` handle is ready to send a request if it has no
+  /// associated buffered requests. This is the same strategy as `mpsc` in the
+  /// futures library.
+  pending_open: store::Queue<stream::NextOpen>,
+  pending_promises: BTreeMap<StreamId, store::Key>,
 
-    /// Connection level flow control governing sent data
-    flow: FlowControl,
+  /// Connection level flow control governing sent data
+  flow: FlowControl,
 
-    /// Stream ID of the last stream opened.
-    last_opened_id: StreamId,
+  /// Stream ID of the last stream opened.
+  last_opened_id: StreamId,
 
-    /// What `DATA` frame is currently being sent in the codec.
-    in_flight_data_frame: InFlightData,
+  /// What `DATA` frame is currently being sent in the codec.
+  in_flight_data_frame: InFlightData,
 
-    /// The maximum amount of bytes a stream should buffer.
-    max_buffer_size: usize,
+  /// The maximum amount of bytes a stream should buffer.
+  max_buffer_size: usize,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 enum InFlightData {
-    /// There is no `DATA` frame in flight.
-    Nothing,
-    /// There is a `DATA` frame in flight belonging to the given stream.
-    DataFrame(store::Key),
-    /// There was a `DATA` frame, but the stream's queue was since cleared.
-    Drop,
+  /// There is no `DATA` frame in flight.
+  Nothing,
+  /// There is a `DATA` frame in flight belonging to the given stream.
+  DataFrame(store::Key),
+  /// There was a `DATA` frame, but the stream's queue was since cleared.
+  Drop,
 }
 
 pub(crate) struct Prioritized<B> {
-    // The buffer
-    inner: Take<B>,
+  // The buffer
+  inner: Take<B>,
 
-    end_of_stream: bool,
+  end_of_stream: bool,
 
-    // The stream that this is associated with
-    stream: store::Key,
+  // The stream that this is associated with
+  stream: store::Key,
 }
 
 // ===== impl Prioritize =====
 
 impl Prioritize {
-    pub fn new(config: &Config) -> Prioritize {
-        let mut flow = FlowControl::new();
+  pub fn new(config: &Config) -> Prioritize {
+    let mut flow = FlowControl::new();
 
-        flow.inc_window(config.remote_init_window_sz)
-            .expect("invalid initial window size");
+    flow
+      .inc_window(config.remote_init_window_sz)
+      .expect("invalid initial window size");
 
-        // TODO: proper error handling
-        let _res = flow.assign_capacity(config.remote_init_window_sz);
-        debug_assert!(_res.is_ok());
+    // TODO: proper error handling
+    let _res = flow.assign_capacity(config.remote_init_window_sz);
+    debug_assert!(_res.is_ok());
 
-        tracing::trace!("Prioritize::new; flow={:?}", flow);
+    tracing::trace!("Prioritize::new; flow={:?}", flow);
 
-        Prioritize {
-            pending_send: store::Queue::new(),
-            pending_capacity: store::Queue::new(),
-            pending_open: store::Queue::new(),
-            flow,
-            last_opened_id: StreamId::ZERO,
-            in_flight_data_frame: InFlightData::Nothing,
-            max_buffer_size: config.local_max_buffer_size,
-        }
+    Prioritize {
+      pending_send: store::Queue::new(),
+      pending_capacity: store::Queue::new(),
+      pending_open: store::Queue::new(),
+      pending_promises: BTreeMap::new(),
+      flow,
+      last_opened_id: StreamId::ZERO,
+      in_flight_data_frame: InFlightData::Nothing,
+      max_buffer_size: config.local_max_buffer_size,
     }
+  }
 
-    pub(crate) fn max_buffer_size(&self) -> usize {
-        self.max_buffer_size
+  pub(crate) fn max_buffer_size(&self) -> usize {
+    self.max_buffer_size
+  }
+
+  /// Queue a frame to be sent to the remote
+  pub fn queue_frame<B>(
+    &mut self,
+    frame: Frame<B>,
+    buffer: &mut Buffer<Frame<B>>,
+    stream: &mut store::Ptr,
+    task: &mut Option<Waker>,
+  ) {
+    let _span = tracing::trace_span!("Prioritize::queue_frame", ?stream.id);
+    if let Frame::PushPromise(promise) = &frame {
+      self
+        .pending_promises
+        .insert(promise.promised_id(), stream.key());
     }
+    // Queue the frame in the buffer
+    stream.pending_send.push_back(buffer, frame);
+    self.schedule_send(stream, task);
+  }
 
-    /// Queue a frame to be sent to the remote
-    pub fn queue_frame<B>(
-        &mut self,
-        frame: Frame<B>,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-        task: &mut Option<Waker>,
-    ) {
-        let _span = tracing::trace_span!("Prioritize::queue_frame", ?stream.id);
-        // Queue the frame in the buffer
-        stream.pending_send.push_back(buffer, frame);
-        self.schedule_send(stream, task);
+  pub fn schedule_send(
+    &mut self,
+    stream: &mut store::Ptr,
+    task: &mut Option<Waker>,
+  ) {
+    if stream.id.is_server_initiated() && stream.state.is_scheduled_reset() {
+      self.cancel_open(stream);
     }
+    // If the stream is waiting to be opened, nothing more to do.
+    if stream.is_send_ready() {
+      tracing::trace!(?stream.id, "schedule_send");
+      // Queue the stream
+      self.pending_send.push(stream);
 
-    pub fn schedule_send(&mut self, stream: &mut store::Ptr, task: &mut Option<Waker>) {
-        // If the stream is waiting to be opened, nothing more to do.
-        if stream.is_send_ready() {
-            tracing::trace!(?stream.id, "schedule_send");
-            // Queue the stream
-            self.pending_send.push(stream);
-
-            // Notify the connection.
-            if let Some(task) = task.take() {
-                task.wake();
-            }
-        }
+      // Notify the connection.
+      if let Some(task) = task.take() {
+        task.wake();
+      }
     }
+  }
 
-    pub fn queue_open(&mut self, stream: &mut store::Ptr) {
-        self.pending_open.push(stream);
-    }
+  pub fn take_pending_open(&mut self) -> store::Queue<stream::NextOpen> {
+    self.pending_open.take()
+  }
 
-    /// Send a data frame
-    pub fn send_data<B>(
-        &mut self,
-        frame: frame::Data<B>,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-        counts: &mut Counts,
-        task: &mut Option<Waker>,
-    ) -> Result<(), UserError>
-    where
-        B: Buf,
+  pub fn cancel_open(&mut self, stream: &mut store::Ptr) {
+    self.pending_open.remove(stream);
+  }
+
+  pub fn queue_open(&mut self, stream: &mut store::Ptr) {
+    self.pending_open.push(stream);
+  }
+
+  /// Send a data frame
+  pub fn send_data<B>(
+    &mut self,
+    frame: frame::Data<B>,
+    buffer: &mut Buffer<Frame<B>>,
+    stream: &mut store::Ptr,
+    counts: &mut Counts,
+    task: &mut Option<Waker>,
+  ) -> Result<(), UserError>
+  where
+    B: Buf,
+  {
+    let sz = frame.payload().remaining();
+
+    if sz > MAX_WINDOW_SIZE as usize
+      || stream.buffered_send_data.checked_add(sz).is_none()
     {
-        let sz = frame.payload().remaining();
-
-        if sz > MAX_WINDOW_SIZE as usize {
-            return Err(UserError::PayloadTooBig);
-        }
-
-        let sz = sz as WindowSize;
-
-        if !stream.state.is_send_streaming() {
-            if stream.state.is_closed() {
-                return Err(InactiveStreamId);
-            } else {
-                return Err(UnexpectedFrameType);
-            }
-        }
-
-        // Update the buffered data counter
-        stream.buffered_send_data += sz as usize;
-
-        let _span =
-            tracing::trace_span!("send_data", sz, requested = stream.requested_send_capacity);
-        tracing::trace!(buffered = stream.buffered_send_data);
-
-        // Implicitly request more send capacity if not enough has been
-        // requested yet.
-        if (stream.requested_send_capacity as usize) < stream.buffered_send_data {
-            // Update the target requested capacity
-            stream.requested_send_capacity =
-                cmp::min(stream.buffered_send_data, WindowSize::MAX as usize) as WindowSize;
-
-            // `try_assign_capacity` will queue the stream to `pending_capacity` if the capcaity
-            // cannot be assigned at the time it is called.
-            self.try_assign_capacity(stream);
-        }
-
-        if frame.is_end_stream() {
-            stream.state.send_close();
-            self.reserve_capacity(0, stream, counts);
-        }
-
-        tracing::trace!(
-            available = %stream.send_flow.available(),
-            buffered = stream.buffered_send_data,
-        );
-
-        // The `stream.buffered_send_data == 0` check is here so that, if a zero
-        // length data frame is queued to the front (there is no previously
-        // queued data), it gets sent out immediately even if there is no
-        // available send window.
-        //
-        // Sending out zero length data frames can be done to signal
-        // end-of-stream.
-        //
-        if stream.send_flow.available() > 0 || stream.buffered_send_data == 0 {
-            // The stream currently has capacity to send the data frame, so
-            // queue it up and notify the connection task.
-            self.queue_frame(frame.into(), buffer, stream, task);
-        } else {
-            // The stream has no capacity to send the frame now, save it but
-            // don't notify the connection task. Once additional capacity
-            // becomes available, the frame will be flushed.
-            stream.pending_send.push_back(buffer, frame.into());
-        }
-
-        Ok(())
+      return Err(UserError::PayloadTooBig);
     }
 
-    /// Request capacity to send data
-    pub fn reserve_capacity(
-        &mut self,
-        capacity: WindowSize,
-        stream: &mut store::Ptr,
-        counts: &mut Counts,
-    ) {
-        let _span = tracing::trace_span!(
-            "reserve_capacity",
-            ?stream.id,
-            requested = capacity,
-            effective = (capacity as usize) + stream.buffered_send_data,
-            curr = stream.requested_send_capacity
-        );
+    let sz = sz as WindowSize;
 
-        // Actual capacity is `capacity` + the current amount of buffered data.
-        // If it were less, then we could never send out the buffered data.
-        let capacity = (capacity as usize) + stream.buffered_send_data;
-
-        match capacity.cmp(&(stream.requested_send_capacity as usize)) {
-            Ordering::Equal => {
-                // Nothing to do
-            }
-            Ordering::Less => {
-                // Update the target requested capacity
-                stream.requested_send_capacity = capacity as WindowSize;
-
-                // Currently available capacity assigned to the stream
-                let available = stream.send_flow.available().as_size();
-
-                // If the stream has more assigned capacity than requested, reclaim
-                // some for the connection
-                if available as usize > capacity {
-                    let diff = available - capacity as WindowSize;
-
-                    // TODO: proper error handling
-                    let _res = stream.send_flow.claim_capacity(diff);
-                    debug_assert!(_res.is_ok());
-
-                    self.assign_connection_capacity(diff, stream, counts);
-                }
-            }
-            Ordering::Greater => {
-                // If trying to *add* capacity, but the stream send side is closed,
-                // there's nothing to be done.
-                if stream.state.is_send_closed() {
-                    return;
-                }
-
-                // Update the target requested capacity
-                stream.requested_send_capacity =
-                    cmp::min(capacity, WindowSize::MAX as usize) as WindowSize;
-
-                // Try to assign additional capacity to the stream. If none is
-                // currently available, the stream will be queued to receive some
-                // when more becomes available.
-                self.try_assign_capacity(stream);
-            }
-        }
+    if !stream.state.is_send_streaming() {
+      if stream.state.is_closed() {
+        return Err(InactiveStreamId);
+      } else {
+        return Err(UnexpectedFrameType);
+      }
     }
 
-    pub fn recv_stream_window_update(
-        &mut self,
-        inc: WindowSize,
-        stream: &mut store::Ptr,
-    ) -> Result<(), Reason> {
-        let _span = tracing::trace_span!(
-            "recv_stream_window_update",
-            ?stream.id,
-            ?stream.state,
-            inc,
-            flow = ?stream.send_flow
-        );
+    let mut remaining = stream.send_content_length;
+    remaining
+      .consume(sz as usize)
+      .map_err(|()| UserError::MalformedHeaders)?;
+    if frame.is_end_stream() {
+      remaining
+        .ensure_complete()
+        .map_err(|()| UserError::MalformedHeaders)?;
+    }
+    stream.send_content_length = remaining;
 
-        if stream.state.is_send_closed() && stream.buffered_send_data == 0 {
-            // We can't send any data, so don't bother doing anything else.
-            return Ok(());
-        }
+    // Update the buffered data counter
+    stream.buffered_send_data += sz as usize;
 
-        // Update the stream level flow control.
-        stream.send_flow.inc_window(inc)?;
+    let _span = tracing::trace_span!(
+      "send_data",
+      sz,
+      requested = stream.requested_send_capacity
+    );
+    tracing::trace!(buffered = stream.buffered_send_data);
 
-        // If the stream is waiting on additional capacity, then this will
-        // assign it (if available on the connection) and notify the producer
-        self.try_assign_capacity(stream);
+    // Implicitly request more send capacity if not enough has been
+    // requested yet.
+    if stream.requested_send_capacity < stream.buffered_send_data {
+      // Update the target requested capacity
+      stream.requested_send_capacity = stream.buffered_send_data;
 
-        Ok(())
+      // `try_assign_capacity` will queue the stream to `pending_capacity` if the capcaity
+      // cannot be assigned at the time it is called.
+      self.try_assign_capacity(stream);
     }
 
-    pub fn recv_connection_window_update(
-        &mut self,
-        inc: WindowSize,
-        store: &mut Store,
-        counts: &mut Counts,
-    ) -> Result<(), Reason> {
-        // Update the connection's window
-        self.flow.inc_window(inc)?;
-
-        self.assign_connection_capacity(inc, store, counts);
-        Ok(())
+    if frame.is_end_stream() {
+      stream.state.send_close();
+      self.reserve_capacity(0, stream, counts, task);
     }
 
-    /// Reclaim all capacity assigned to the stream and re-assign it to the
-    /// connection
-    pub fn reclaim_all_capacity(&mut self, stream: &mut store::Ptr, counts: &mut Counts) {
+    tracing::trace!(
+        available = %stream.send_flow.available(),
+        buffered = stream.buffered_send_data,
+    );
+
+    // The `stream.buffered_send_data == 0` check is here so that, if a zero
+    // length data frame is queued to the front (there is no previously
+    // queued data), it gets sent out immediately even if there is no
+    // available send window.
+    //
+    // Sending out zero length data frames can be done to signal
+    // end-of-stream.
+    //
+    if stream.send_flow.available() > 0 || stream.buffered_send_data == 0 {
+      // The stream currently has capacity to send the data frame, so
+      // queue it up and notify the connection task.
+      self.queue_frame(frame.into(), buffer, stream, task);
+    } else {
+      // The stream has no capacity to send the frame now, save it but
+      // don't notify the connection task. Once additional capacity
+      // becomes available, the frame will be flushed.
+      stream.pending_send.push_back(buffer, frame.into());
+    }
+
+    Ok(())
+  }
+
+  /// Request capacity to send data
+  pub fn reserve_capacity(
+    &mut self,
+    capacity: usize,
+    stream: &mut store::Ptr,
+    counts: &mut Counts,
+    task: &mut Option<Waker>,
+  ) {
+    let _span = tracing::trace_span!(
+        "reserve_capacity",
+        ?stream.id,
+        requested = capacity,
+        effective = capacity.saturating_add(stream.buffered_send_data),
+        curr = stream.requested_send_capacity
+    );
+
+    // Actual capacity is `capacity` + the current amount of buffered data.
+    // If it were less, then we could never send out the buffered data.
+    let capacity = capacity.saturating_add(stream.buffered_send_data);
+
+    match capacity.cmp(&(stream.requested_send_capacity)) {
+      Ordering::Equal => {
+        // Nothing to do
+      }
+      Ordering::Less => {
+        // Update the target requested capacity
+        stream.requested_send_capacity = capacity;
+
+        // Currently available capacity assigned to the stream
         let available = stream.send_flow.available().as_size();
-        if available > 0 {
-            // TODO: proper error handling
-            let _res = stream.send_flow.claim_capacity(available);
-            debug_assert!(_res.is_ok());
-            // Re-assign all capacity to the connection
-            self.assign_connection_capacity(available, stream, counts);
+
+        // If the stream has more assigned capacity than requested, reclaim
+        // some for the connection
+        if available as usize > capacity {
+          let diff = available - capacity as WindowSize;
+
+          // TODO: proper error handling
+          let _res = stream.send_flow.claim_capacity(diff);
+          debug_assert!(_res.is_ok());
+
+          self.assign_connection_capacity(diff, stream, counts);
+          if !self.pending_send.is_empty() {
+            if let Some(task) = task.take() {
+              task.wake();
+            }
+          }
         }
+      }
+      Ordering::Greater => {
+        // If trying to *add* capacity, but the stream send side is closed,
+        // there's nothing to be done.
+        if stream.state.is_send_closed() {
+          return;
+        }
+
+        // Update the target requested capacity
+        stream.requested_send_capacity = capacity;
+
+        // Try to assign additional capacity to the stream. If none is
+        // currently available, the stream will be queued to receive some
+        // when more becomes available.
+        self.try_assign_capacity(stream);
+      }
+    }
+  }
+
+  pub fn recv_stream_window_update(
+    &mut self,
+    inc: WindowSize,
+    stream: &mut store::Ptr,
+  ) -> Result<(), Reason> {
+    let _span = tracing::trace_span!(
+        "recv_stream_window_update",
+        ?stream.id,
+        ?stream.state,
+        inc,
+        flow = ?stream.send_flow
+    );
+
+    if stream.state.is_send_closed() && stream.buffered_send_data == 0 {
+      // We can't send any data, so don't bother doing anything else.
+      return Ok(());
     }
 
-    /// Reclaim just reserved capacity, not buffered capacity, and re-assign
-    /// it to the connection
-    pub fn reclaim_reserved_capacity(&mut self, stream: &mut store::Ptr, counts: &mut Counts) {
-        // only reclaim reserved capacity that isn't already buffered
-        if stream.send_flow.available().as_size() as usize > stream.buffered_send_data {
-            let reserved =
-                stream.send_flow.available().as_size() - stream.buffered_send_data as WindowSize;
+    // Update the stream level flow control.
+    stream.send_flow.inc_window(inc)?;
 
-            // Panic safety: due to how `reserved` is computed it can't be greater
-            // than what's available.
-            stream
-                .send_flow
-                .claim_capacity(reserved)
-                .expect("window size should be greater than reserved");
+    // If the stream is waiting on additional capacity, then this will
+    // assign it (if available on the connection) and notify the producer
+    self.try_assign_capacity(stream);
 
-            self.assign_connection_capacity(reserved, stream, counts);
-        }
+    Ok(())
+  }
+
+  pub fn recv_connection_window_update(
+    &mut self,
+    inc: WindowSize,
+    store: &mut Store,
+    counts: &mut Counts,
+  ) -> Result<(), Reason> {
+    // Update the connection's window
+    self.flow.inc_window(inc)?;
+
+    self.assign_connection_capacity(inc, store, counts);
+    Ok(())
+  }
+
+  /// Reclaim all capacity assigned to the stream and re-assign it to the
+  /// connection
+  pub fn reclaim_all_capacity(
+    &mut self,
+    stream: &mut store::Ptr,
+    counts: &mut Counts,
+  ) {
+    let available = stream.send_flow.available().as_size();
+    if available > 0 {
+      // TODO: proper error handling
+      let _res = stream.send_flow.claim_capacity(available);
+      debug_assert!(_res.is_ok());
+      // Re-assign all capacity to the connection
+      self.assign_connection_capacity(available, stream, counts);
     }
+  }
 
-    pub fn clear_pending_capacity(&mut self, store: &mut Store, counts: &mut Counts) {
-        let _span = tracing::trace_span!("clear_pending_capacity");
-        while let Some(stream) = self.pending_capacity.pop(store) {
-            counts.transition(stream, |_, _stream| {
-                tracing::trace!(?_stream.id, "clear_pending_capacity");
-            })
-        }
-    }
-
-    pub fn assign_connection_capacity<R>(
-        &mut self,
-        inc: WindowSize,
-        store: &mut R,
-        counts: &mut Counts,
-    ) where
-        R: Resolve,
+  /// Reclaim just reserved capacity, not buffered capacity, and re-assign
+  /// it to the connection
+  pub fn reclaim_reserved_capacity(
+    &mut self,
+    stream: &mut store::Ptr,
+    counts: &mut Counts,
+  ) {
+    // only reclaim reserved capacity that isn't already buffered
+    if stream.send_flow.available().as_size() as usize
+      > stream.buffered_send_data
     {
-        let _span = tracing::trace_span!("assign_connection_capacity", inc);
+      let reserved = stream.send_flow.available().as_size()
+        - stream.buffered_send_data as WindowSize;
 
-        // TODO: proper error handling
-        let _res = self.flow.assign_capacity(inc);
-        debug_assert!(_res.is_ok());
+      // Panic safety: due to how `reserved` is computed it can't be greater
+      // than what's available.
+      stream
+        .send_flow
+        .claim_capacity(reserved)
+        .expect("window size should be greater than reserved");
 
-        // Assign newly acquired capacity to streams pending capacity.
-        while self.flow.available() > 0 {
-            let stream = match self.pending_capacity.pop(store) {
-                Some(stream) => stream,
-                None => return,
-            };
+      self.assign_connection_capacity(reserved, stream, counts);
+    }
+  }
 
-            // Streams pending capacity may have been reset before capacity
-            // became available. In that case, the stream won't want any
-            // capacity, and so we shouldn't "transition" on it, but just evict
-            // it and continue the loop.
-            if !(stream.state.is_send_streaming() || stream.buffered_send_data > 0) {
-                continue;
-            }
+  pub fn clear_pending_capacity(
+    &mut self,
+    store: &mut Store,
+    counts: &mut Counts,
+  ) {
+    let _span = tracing::trace_span!("clear_pending_capacity");
+    while let Some(stream) = self.pending_capacity.pop(store) {
+      counts.transition(stream, |_, _stream| {
+        tracing::trace!(?_stream.id, "clear_pending_capacity");
+      })
+    }
+  }
 
-            counts.transition(stream, |_, stream| {
-                // Try to assign capacity to the stream. This will also re-queue the
-                // stream if there isn't enough connection level capacity to fulfill
-                // the capacity request.
-                self.try_assign_capacity(stream);
-            })
+  pub fn assign_connection_capacity<R>(
+    &mut self,
+    inc: WindowSize,
+    store: &mut R,
+    counts: &mut Counts,
+  ) where
+    R: Resolve,
+  {
+    let _span = tracing::trace_span!("assign_connection_capacity", inc);
+
+    // TODO: proper error handling
+    let _res = self.flow.assign_capacity(inc);
+    debug_assert!(_res.is_ok());
+
+    // Assign newly acquired capacity to streams pending capacity.
+    while self.flow.available() > 0 {
+      let mut stream = match self.pending_capacity.pop(store) {
+        Some(stream) => stream,
+        None => return,
+      };
+
+      // Streams pending capacity may have been reset before capacity
+      // became available. In that case, the stream won't want any
+      // capacity, and so we shouldn't "transition" on it, but just evict
+      // it and continue the loop.
+      if !(stream.state.is_send_streaming() || stream.buffered_send_data > 0) {
+        if stream.is_released() {
+          self.pending_send.push(&mut stream);
         }
+        continue;
+      }
+
+      counts.transition(stream, |_, stream| {
+        // Try to assign capacity to the stream. This will also re-queue the
+        // stream if there isn't enough connection level capacity to fulfill
+        // the capacity request.
+        self.try_assign_capacity(stream);
+      })
+    }
+  }
+
+  /// Request capacity to send data
+  fn try_assign_capacity(&mut self, stream: &mut store::Ptr) {
+    // Streams over the max concurrent count should not have capacity assign to avoid starving the connection
+    // capacity for open streams
+    if !stream.is_send_ready() {
+      return;
     }
 
-    /// Request capacity to send data
-    fn try_assign_capacity(&mut self, stream: &mut store::Ptr) {
-        // Streams over the max concurrent count should not have capacity assign to avoid starving the connection
-        // capacity for open streams
-        if stream.is_pending_open {
-            return;
-        }
+    let total_requested = WindowSize::try_from(stream.requested_send_capacity)
+      .unwrap_or(WindowSize::MAX);
 
-        let total_requested = stream.requested_send_capacity;
+    // Total requested should never go below actual assigned
+    // (Note: the window size can go lower than assigned)
+    debug_assert!(stream.send_flow.available() <= total_requested as usize);
 
-        // Total requested should never go below actual assigned
-        // (Note: the window size can go lower than assigned)
-        debug_assert!(stream.send_flow.available() <= total_requested as usize);
+    // The amount of additional capacity that the stream requests.
+    // Don't assign more than the window has available!
+    let additional = cmp::min(
+      total_requested - stream.send_flow.available().as_size(),
+      // Can't assign more than what is available
+      stream.send_flow.window_size() - stream.send_flow.available().as_size(),
+    );
+    let _span = tracing::trace_span!("try_assign_capacity", ?stream.id);
+    tracing::trace!(
+        requested = total_requested,
+        additional,
+        buffered = stream.buffered_send_data,
+        window = stream.send_flow.window_size(),
+        conn = %self.flow.available()
+    );
 
-        // The amount of additional capacity that the stream requests.
-        // Don't assign more than the window has available!
-        let additional = cmp::min(
-            total_requested - stream.send_flow.available().as_size(),
-            // Can't assign more than what is available
-            stream.send_flow.window_size() - stream.send_flow.available().as_size(),
-        );
-        let _span = tracing::trace_span!("try_assign_capacity", ?stream.id);
-        tracing::trace!(
-            requested = total_requested,
-            additional,
-            buffered = stream.buffered_send_data,
-            window = stream.send_flow.window_size(),
-            conn = %self.flow.available()
-        );
-
-        if additional == 0 {
-            // Nothing more to do
-            return;
-        }
-
-        // The stream may have been reset or closed since capacity was requested.
-        if !stream.state.is_send_streaming() && stream.buffered_send_data == 0 {
-            return;
-        }
-
-        // The amount of currently available capacity on the connection
-        let conn_available = self.flow.available().as_size();
-
-        // First check if capacity is immediately available
-        if conn_available > 0 {
-            // The amount of capacity to assign to the stream
-            // TODO: Should prioritization factor into this?
-            let assign = cmp::min(conn_available, additional);
-
-            tracing::trace!(capacity = assign, "assigning");
-
-            // Assign the capacity to the stream
-            stream.assign_capacity(assign, self.max_buffer_size);
-
-            // Claim the capacity from the connection
-            // TODO: proper error handling
-            let _res = self.flow.claim_capacity(assign);
-            debug_assert!(_res.is_ok());
-        }
-
-        tracing::trace!(
-            available = %stream.send_flow.available(),
-            requested = stream.requested_send_capacity,
-            buffered = stream.buffered_send_data,
-            has_unavailable = %stream.send_flow.has_unavailable()
-        );
-
-        if stream.send_flow.available() < stream.requested_send_capacity as usize
-            && stream.send_flow.has_unavailable()
-        {
-            // The stream requires additional capacity and the stream's
-            // window has available capacity, but the connection window
-            // does not.
-            //
-            // In this case, the stream needs to be queued up for when the
-            // connection has more capacity.
-            self.pending_capacity.push(stream);
-        }
-
-        // If data is buffered and the stream is send ready, then
-        // schedule the stream for execution
-        if stream.buffered_send_data > 0 && stream.is_send_ready() {
-            // TODO: This assertion isn't *exactly* correct. There can still be
-            // buffered send data while the stream's pending send queue is
-            // empty. This can happen when a large data frame is in the process
-            // of being **partially** sent. Once the window has been sent, the
-            // data frame will be returned to the prioritization layer to be
-            // re-scheduled.
-            //
-            // That said, it would be nice to figure out how to make this
-            // assertion correctly.
-            //
-            // debug_assert!(!stream.pending_send.is_empty());
-
-            self.pending_send.push(stream);
-        }
+    if additional == 0 {
+      // Nothing more to do
+      return;
     }
 
-    pub fn poll_complete<T, B>(
-        &mut self,
-        cx: &mut Context,
-        buffer: &mut Buffer<Frame<B>>,
-        store: &mut Store,
-        counts: &mut Counts,
-        dst: &mut Codec<T, Prioritized<B>>,
-    ) -> Poll<io::Result<()>>
-    where
-        T: AsyncWrite + Unpin,
-        B: Buf,
+    // The stream may have been reset or closed since capacity was requested.
+    if !stream.state.is_send_streaming() && stream.buffered_send_data == 0 {
+      return;
+    }
+
+    // The amount of currently available capacity on the connection
+    let conn_available = self.flow.available().as_size();
+
+    // First check if capacity is immediately available
+    if conn_available > 0 {
+      // The amount of capacity to assign to the stream
+      // TODO: Should prioritization factor into this?
+      let assign = cmp::min(conn_available, additional);
+
+      tracing::trace!(capacity = assign, "assigning");
+
+      // Assign the capacity to the stream
+      stream.assign_capacity(assign, self.max_buffer_size);
+
+      // Claim the capacity from the connection
+      // TODO: proper error handling
+      let _res = self.flow.claim_capacity(assign);
+      debug_assert!(_res.is_ok());
+    }
+
+    tracing::trace!(
+        available = %stream.send_flow.available(),
+        requested = stream.requested_send_capacity,
+        buffered = stream.buffered_send_data,
+        has_unavailable = %stream.send_flow.has_unavailable()
+    );
+
+    if stream.send_flow.available() < stream.requested_send_capacity
+      && stream.send_flow.has_unavailable()
     {
-        // Ensure codec is ready
-        ready!(dst.poll_ready(cx))?;
-
-        // Reclaim any frame that has previously been written
-        self.reclaim_frame(buffer, store, dst);
-
-        // The max frame length
-        let max_frame_len = dst.max_send_frame_size();
-
-        tracing::trace!("poll_complete");
-
-        loop {
-            if let Some(mut stream) = self.pop_pending_open(store, counts) {
-                self.pending_send.push_front(&mut stream);
-                self.try_assign_capacity(&mut stream);
-            }
-
-            match self.pop_frame(buffer, store, max_frame_len, counts) {
-                Some(frame) => {
-                    tracing::trace!(?frame, "writing");
-
-                    debug_assert_eq!(self.in_flight_data_frame, InFlightData::Nothing);
-                    if let Frame::Data(ref frame) = frame {
-                        self.in_flight_data_frame = InFlightData::DataFrame(frame.payload().stream);
-                    }
-                    dst.buffer(frame).expect("invalid frame");
-
-                    // Ensure the codec is ready to try the loop again.
-                    ready!(dst.poll_ready(cx))?;
-
-                    // Because, always try to reclaim...
-                    self.reclaim_frame(buffer, store, dst);
-                }
-                None => {
-                    // Try to flush the codec.
-                    ready!(dst.flush(cx))?;
-
-                    // This might release a data frame...
-                    if !self.reclaim_frame(buffer, store, dst) {
-                        return Poll::Ready(Ok(()));
-                    }
-
-                    // No need to poll ready as poll_complete() does this for
-                    // us...
-                }
-            }
-        }
+      // The stream requires additional capacity and the stream's
+      // window has available capacity, but the connection window
+      // does not.
+      //
+      // In this case, the stream needs to be queued up for when the
+      // connection has more capacity.
+      self.pending_capacity.push(stream);
     }
 
-    /// Tries to reclaim a pending data frame from the codec.
-    ///
-    /// Returns true if a frame was reclaimed.
-    ///
-    /// When a data frame is written to the codec, it may not be written in its
-    /// entirety (large chunks are split up into potentially many data frames).
-    /// In this case, the stream needs to be reprioritized.
-    fn reclaim_frame<T, B>(
-        &mut self,
-        buffer: &mut Buffer<Frame<B>>,
-        store: &mut Store,
-        dst: &mut Codec<T, Prioritized<B>>,
-    ) -> bool
-    where
-        B: Buf,
-    {
-        let _span = tracing::trace_span!("try_reclaim_frame");
+    // If data is buffered and the stream is send ready, then
+    // schedule the stream for execution
+    if stream.buffered_send_data > 0 && stream.is_send_ready() {
+      // TODO: This assertion isn't *exactly* correct. There can still be
+      // buffered send data while the stream's pending send queue is
+      // empty. This can happen when a large data frame is in the process
+      // of being **partially** sent. Once the window has been sent, the
+      // data frame will be returned to the prioritization layer to be
+      // re-scheduled.
+      //
+      // That said, it would be nice to figure out how to make this
+      // assertion correctly.
+      //
+      // debug_assert!(!stream.pending_send.is_empty());
 
-        // First check if there are any data chunks to take back
-        if let Some(frame) = dst.take_last_data_frame() {
-            self.reclaim_frame_inner(buffer, store, frame)
-        } else {
-            false
+      self.pending_send.push(stream);
+    }
+  }
+
+  fn poll_write_ready<T, B>(
+    cx: &mut Context<'_>,
+    store: &mut Store,
+    counts: &mut Counts,
+    dst: &mut Codec<T, Prioritized<B>>,
+  ) -> Poll<io::Result<bool>>
+  where
+    T: AsyncWrite + Unpin,
+    B: Buf,
+  {
+    let should_flush = dst.check_upload_pending();
+    if should_flush {
+      ready!(dst.flush(cx))?;
+    } else {
+      ready!(dst.poll_ready(cx))?;
+    }
+    if let Some(id) = dst.take_flushed_upload() {
+      counts.finish_upload_flush(store, id);
+    }
+    Poll::Ready(Ok(should_flush))
+  }
+
+  pub fn poll_complete<T, B>(
+    &mut self,
+    cx: &mut Context,
+    buffer: &mut Buffer<Frame<B>>,
+    store: &mut Store,
+    counts: &mut Counts,
+    dst: &mut Codec<T, Prioritized<B>>,
+  ) -> Poll<io::Result<()>>
+  where
+    T: AsyncWrite + Unpin,
+    B: Buf,
+  {
+    // Ensure codec is ready
+    let mut is_flushed =
+      ready!(Self::poll_write_ready(cx, store, counts, dst))?;
+
+    // Reclaim any frame that has previously been written
+    self.reclaim_frame(buffer, store, dst);
+
+    tracing::trace!("poll_complete");
+
+    loop {
+      if let Some(mut stream) = self.pop_pending_open(store, counts) {
+        self.pending_send.push_front(&mut stream);
+        self.try_assign_capacity(&mut stream);
+      }
+
+      match self.pop_frame(buffer, store, dst, counts) {
+        Some(frame) => {
+          tracing::trace!(?frame, "writing");
+
+          debug_assert_eq!(self.in_flight_data_frame, InFlightData::Nothing);
+          if let Frame::Data(ref frame) = frame {
+            self.in_flight_data_frame =
+              InFlightData::DataFrame(frame.payload().stream);
+          }
+          dst.buffer(frame).expect("invalid frame");
+
+          // Ensure the codec is ready to try the loop again.
+          is_flushed = ready!(Self::poll_write_ready(cx, store, counts, dst))?;
+
+          // Because, always try to reclaim...
+          self.reclaim_frame(buffer, store, dst);
         }
+        None => {
+          // Try to flush the codec.
+          if !is_flushed {
+            ready!(dst.flush(cx))?;
+          }
+
+          // This might release a data frame...
+          if !self.reclaim_frame(buffer, store, dst) {
+            return Poll::Ready(Ok(()));
+          }
+
+          // No need to poll ready as poll_complete() does this for
+          // us...
+        }
+      }
+    }
+  }
+
+  /// Tries to reclaim a pending data frame from the codec.
+  ///
+  /// Returns true if a frame was reclaimed.
+  ///
+  /// When a data frame is written to the codec, it may not be written in its
+  /// entirety (large chunks are split up into potentially many data frames).
+  /// In this case, the stream needs to be reprioritized.
+  fn reclaim_frame<T, B>(
+    &mut self,
+    buffer: &mut Buffer<Frame<B>>,
+    store: &mut Store,
+    dst: &mut Codec<T, Prioritized<B>>,
+  ) -> bool
+  where
+    B: Buf,
+  {
+    let _span = tracing::trace_span!("try_reclaim_frame");
+
+    // First check if there are any data chunks to take back
+    if let Some(frame) = dst.take_last_data_frame() {
+      self.reclaim_frame_inner(buffer, store, frame)
+    } else {
+      false
+    }
+  }
+
+  fn reclaim_frame_inner<B>(
+    &mut self,
+    buffer: &mut Buffer<Frame<B>>,
+    store: &mut Store,
+    frame: frame::Data<Prioritized<B>>,
+  ) -> bool
+  where
+    B: Buf,
+  {
+    tracing::trace!(
+      ?frame,
+      sz = frame.payload().inner.get_ref().remaining(),
+      "reclaimed"
+    );
+
+    let mut eos = false;
+    let key = frame.payload().stream;
+
+    match mem::replace(&mut self.in_flight_data_frame, InFlightData::Nothing) {
+      InFlightData::Nothing => panic!("wasn't expecting a frame to reclaim"),
+      InFlightData::Drop => {
+        tracing::trace!("not reclaiming frame for cancelled stream");
+        return false;
+      }
+      InFlightData::DataFrame(k) => {
+        debug_assert_eq!(k, key);
+      }
     }
 
-    fn reclaim_frame_inner<B>(
-        &mut self,
-        buffer: &mut Buffer<Frame<B>>,
-        store: &mut Store,
-        frame: frame::Data<Prioritized<B>>,
-    ) -> bool
-    where
-        B: Buf,
-    {
-        tracing::trace!(
-            ?frame,
-            sz = frame.payload().inner.get_ref().remaining(),
-            "reclaimed"
-        );
+    let mut frame = frame.map(|prioritized| {
+      // TODO: Ensure fully written
+      eos = prioritized.end_of_stream;
+      prioritized.inner.into_inner()
+    });
 
-        let mut eos = false;
-        let key = frame.payload().stream;
+    if frame.payload().has_remaining() {
+      let mut stream = store.resolve(key);
 
-        match mem::replace(&mut self.in_flight_data_frame, InFlightData::Nothing) {
-            InFlightData::Nothing => panic!("wasn't expecting a frame to reclaim"),
-            InFlightData::Drop => {
-                tracing::trace!("not reclaiming frame for cancelled stream");
-                return false;
-            }
-            InFlightData::DataFrame(k) => {
-                debug_assert_eq!(k, key);
-            }
-        }
+      if eos {
+        frame.set_end_stream(true);
+      }
 
-        let mut frame = frame.map(|prioritized| {
-            // TODO: Ensure fully written
-            eos = prioritized.end_of_stream;
-            prioritized.inner.into_inner()
+      self.push_back_frame(frame.into(), buffer, &mut stream);
+
+      return true;
+    }
+
+    false
+  }
+
+  /// Push the frame to the front of the stream's deque, scheduling the
+  /// stream if needed.
+  fn push_back_frame<B>(
+    &mut self,
+    frame: Frame<B>,
+    buffer: &mut Buffer<Frame<B>>,
+    stream: &mut store::Ptr,
+  ) {
+    // Push the frame to the front of the stream's deque
+    stream.pending_send.push_front(buffer, frame);
+
+    // If needed, schedule the sender
+    if stream.send_flow.available() > 0 || !self.pending_promises.is_empty() {
+      debug_assert!(!stream.pending_send.is_empty());
+      self.pending_send.push(stream);
+    }
+  }
+
+  pub(super) fn cancel_pending_promises<B>(
+    &mut self,
+    buffer: &mut Buffer<Frame<B>>,
+    store: &mut Store,
+    counts: &mut Counts,
+  ) {
+    let mut parents = BTreeMap::new();
+    while let Some((&id, &key)) = self.pending_promises.last_key_value() {
+      self.pending_promises.remove(&id);
+      parents.insert(store.resolve(key).id, key);
+      if let Some(child) = store.find_mut(&id) {
+        counts.transition(child, |counts, stream| {
+          stream.is_pending_push = false;
+          stream.set_reset(Reason::CANCEL, Initiator::Library);
+          self.clear_queue(buffer, stream, counts);
+          self.reclaim_all_capacity(stream, counts);
         });
-
-        if frame.payload().has_remaining() {
-            let mut stream = store.resolve(key);
-
-            if eos {
-                frame.set_end_stream(true);
-            }
-
-            self.push_back_frame(frame.into(), buffer, &mut stream);
-
-            return true;
-        }
-
-        false
+      }
     }
 
-    /// Push the frame to the front of the stream's deque, scheduling the
-    /// stream if needed.
-    fn push_back_frame<B>(
-        &mut self,
-        frame: Frame<B>,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-    ) {
-        // Push the frame to the front of the stream's deque
-        stream.pending_send.push_front(buffer, frame);
-
-        // If needed, schedule the sender
-        if stream.send_flow.available() > 0 {
-            debug_assert!(!stream.pending_send.is_empty());
-            self.pending_send.push(stream);
+    let mut should_prune = false;
+    for key in parents.into_values() {
+      counts.transition(store.resolve(key), |_, parent| {
+        let mut queued =
+          mem::replace(&mut parent.pending_send, buffer::Deque::new());
+        while let Some(frame) = queued.pop_front(buffer) {
+          if matches!(&frame, Frame::PushPromise(_)) {
+            continue;
+          }
+          parent.pending_send.push_back(buffer, frame);
         }
+        let is_waiting = mem::take(&mut parent.is_waiting_for_push_turn);
+        if parent.pending_send.is_empty() && !parent.state.is_scheduled_reset()
+        {
+          should_prune |= parent.is_pending_send;
+        } else if is_waiting && parent.is_send_ready() {
+          self.pending_send.push(parent);
+        }
+        if is_waiting {
+          self.try_assign_capacity(parent);
+        }
+      });
+    }
+    if should_prune {
+      let mut queued = self.pending_send.take();
+      while let Some(mut parent) = queued.pop(store) {
+        if !parent.pending_send.is_empty() || parent.state.is_scheduled_reset()
+        {
+          self.pending_send.push(&mut parent);
+        } else {
+          let is_pending_reset = parent.is_pending_reset_expiration();
+          counts.transition_after(parent, is_pending_reset);
+        }
+      }
+    }
+  }
+
+  fn finish_promise(&mut self, id: StreamId, stream: &mut store::Ptr) {
+    self.pending_promises.remove(&id);
+    if let Some((_, &key)) = self.pending_promises.first_key_value() {
+      let mut parent = stream.resolve(key);
+      if parent.is_waiting_for_push_turn {
+        parent.is_waiting_for_push_turn = false;
+        self.pending_send.push(&mut parent);
+        self.try_assign_capacity(&mut parent);
+      }
+    }
+  }
+
+  pub fn clear_queue<B>(
+    &mut self,
+    buffer: &mut Buffer<Frame<B>>,
+    stream: &mut store::Ptr,
+    counts: &mut Counts,
+  ) {
+    let _span = tracing::trace_span!("clear_queue", ?stream.id);
+    if stream.id.is_server_initiated() && stream.is_pending_open {
+      self.pending_open.remove(stream);
     }
 
-    pub fn clear_queue<B>(&mut self, buffer: &mut Buffer<Frame<B>>, stream: &mut store::Ptr) {
-        let _span = tracing::trace_span!("clear_queue", ?stream.id);
-
-        // TODO: make this more efficient?
-        while let Some(_frame) = stream.pending_send.pop_front(buffer) {
-            tracing::trace!(?_frame, "dropping");
+    self.pending_capacity.remove(stream);
+    stream.is_waiting_for_push_turn = false;
+    // TODO: make this more efficient?
+    while let Some(_frame) = stream.pending_send.pop_front(buffer) {
+      tracing::trace!(?_frame, "dropping");
+      if let Frame::PushPromise(promise) = _frame {
+        self.finish_promise(promise.promised_id(), stream);
+        if let Some(mut child) =
+          stream.store_mut().find_mut(&promise.promised_id())
+        {
+          child.is_pending_push = false;
+          child.set_reset(Reason::CANCEL, Initiator::Library);
+          self.pending_send.push(&mut child);
+          self.clear_queue(buffer, &mut child, counts);
+          self.reclaim_all_capacity(&mut child, counts);
         }
-
-        stream.buffered_send_data = 0;
-        stream.requested_send_capacity = 0;
-        if let InFlightData::DataFrame(key) = self.in_flight_data_frame {
-            if stream.key() == key {
-                // This stream could get cleaned up now - don't allow the buffered frame to get reclaimed.
-                self.in_flight_data_frame = InFlightData::Drop;
-            }
-        }
+      }
     }
 
-    pub fn clear_pending_send(&mut self, store: &mut Store, counts: &mut Counts) {
-        while let Some(mut stream) = self.pending_send.pop(store) {
-            let is_pending_reset = stream.is_pending_reset_expiration();
-            if let Some(reason) = stream.state.get_scheduled_reset() {
-                stream.set_reset(reason, Initiator::Library);
+    stream.is_pending_upload_flush = false;
+    stream.buffered_send_data = 0;
+    stream.requested_send_capacity = 0;
+    if let InFlightData::DataFrame(key) = self.in_flight_data_frame {
+      if stream.key() == key {
+        // This stream could get cleaned up now - don't allow the buffered frame to get reclaimed.
+        self.in_flight_data_frame = InFlightData::Drop;
+      }
+    }
+  }
+
+  pub fn clear_pending_send(&mut self, store: &mut Store, counts: &mut Counts) {
+    while let Some(mut stream) = self.pending_send.pop(store) {
+      let is_pending_reset = stream.is_pending_reset_expiration();
+      if let Some(reason) = stream.state.get_scheduled_reset() {
+        stream.set_reset(reason, Initiator::Library);
+      }
+      counts.transition_after(stream, is_pending_reset);
+    }
+  }
+
+  pub fn clear_pending_open(&mut self, store: &mut Store, counts: &mut Counts) {
+    while let Some(stream) = self.pending_open.pop(store) {
+      let is_pending_reset = stream.is_pending_reset_expiration();
+      counts.transition_after(stream, is_pending_reset);
+    }
+  }
+
+  fn pop_frame<T, B>(
+    &mut self,
+    buffer: &mut Buffer<Frame<B>>,
+    store: &mut Store,
+    dst: &mut Codec<T, Prioritized<B>>,
+    counts: &mut Counts,
+  ) -> Option<Frame<Prioritized<B>>>
+  where
+    B: Buf,
+  {
+    let _span = tracing::trace_span!("pop_frame");
+
+    // The max frame length
+    let max_len = dst.max_send_frame_size();
+
+    loop {
+      let mut stream = self.pending_send.pop(store)?;
+
+      let _span = tracing::trace_span!("popped", ?stream.id, ?stream.state);
+
+      // It's possible that this stream, besides having data to send,
+      // is also queued to send a reset, and thus is already in the queue
+      // to wait for "some time" after a reset.
+      //
+      // To be safe, we just always ask the stream.
+      let is_pending_reset = stream.is_pending_reset_expiration();
+
+      tracing::trace!(is_pending_reset);
+
+      if !stream.is_counted && stream.state.is_scheduled_reset() {
+        self.clear_queue(buffer, &mut stream, counts);
+        self.reclaim_all_capacity(&mut stream, counts);
+        if stream.id.is_client_initiated() && !counts.peer().is_server() {
+          stream.set_reset(Reason::CANCEL, Initiator::Library);
+          counts.transition_after(stream, is_pending_reset);
+          continue;
+        }
+      }
+
+      let frame = match stream.pending_send.pop_front(buffer) {
+        Some(Frame::Data(mut frame)) => {
+          if let Some(reason) = stream.state.get_scheduled_reset() {
+            // If a reset is scheduled due to cancellation or
+            // an error, discard buffered DATA and let the `None`
+            // arm emit the RST_STREAM on the next iteration.
+            //
+            // NO_ERROR is excluded. Per RFC 9113 §8.1, a NO_ERROR
+            // stream reset may only be sent after a complete
+            // response, which requires sending all queued DATA.
+            if reason != Reason::NO_ERROR {
+              stream.pending_send.push_front(buffer, frame.into());
+              self.clear_queue(buffer, &mut stream, counts);
+              self.reclaim_all_capacity(&mut stream, counts);
+              self.pending_send.push(&mut stream);
+              continue;
             }
+          }
+
+          // Get the amount of capacity remaining for stream's
+          // window.
+          let stream_capacity = stream.send_flow.available();
+          let sz = frame.payload().remaining();
+
+          tracing::trace!(
+              sz,
+              eos = frame.is_end_stream(),
+              window = %stream_capacity,
+              available = %stream.send_flow.available(),
+              requested = stream.requested_send_capacity,
+              buffered = stream.buffered_send_data,
+              "data frame"
+          );
+
+          // Zero length data frames always have capacity to
+          // be sent.
+          if sz > 0 && stream_capacity == 0 {
+            tracing::trace!("stream capacity is 0");
+
+            // Ensure that the stream is waiting for
+            // connection level capacity
+            //
+            // TODO: uncomment
+            // debug_assert!(stream.is_pending_send_capacity);
+
+            // The stream has no more capacity, this can
+            // happen if the remote reduced the stream
+            // window. In this case, we need to buffer the
+            // frame and wait for a window update...
+            stream.pending_send.push_front(buffer, frame.into());
+            if !self.pending_promises.is_empty()
+              && stream.pending_send.check_and_promote_first(buffer, |item| {
+                matches!(item, Frame::PushPromise(_))
+              })
+            {
+              self.pending_send.push(&mut stream);
+            }
+            continue;
+          }
+
+          // Only send up to the max frame length
+          let len = cmp::min(sz, max_len);
+
+          // Only send up to the stream's window capacity
+          let len =
+            cmp::min(len, stream_capacity.as_size() as usize) as WindowSize;
+
+          // There *must* be be enough connection level
+          // capacity at this point.
+          debug_assert!(len <= self.flow.window_size());
+
+          // Check if the stream level window the peer knows is available. In some
+          // scenarios, maybe the window we know is available but the window which
+          // peer knows is not.
+          if len > 0 && len > stream.send_flow.window_size() {
+            stream.pending_send.push_front(buffer, frame.into());
+            continue;
+          }
+
+          tracing::trace!(len, "sending data frame");
+
+          // Update the flow control
+          {
+            let _span = tracing::trace_span!("updating stream flow");
+
+            stream.send_data(len, self.max_buffer_size);
+
+            // Assign the capacity back to the connection that
+            // was just consumed from the stream in the previous
+            // line.
+            // TODO: proper error handling
+            let _res = self.flow.assign_capacity(len);
+            debug_assert!(_res.is_ok());
+          }
+
+          let (eos, len) = {
+            let _span = tracing::trace_span!("updating connection flow");
+
+            // TODO: proper error handling
+            let _res = self.flow.send_data(len);
+            debug_assert!(_res.is_ok());
+
+            // Wrap the frame's data payload to ensure that the
+            // correct amount of data gets written.
+
+            let eos = frame.is_end_stream();
+            let len = len as usize;
+
+            if frame.payload().remaining() > len {
+              frame.set_end_stream(false);
+            }
+            (eos, len)
+          };
+
+          Frame::Data(frame.map(|buf| Prioritized {
+            inner: buf.take(len),
+            end_of_stream: eos,
+            stream: stream.key(),
+          }))
+        }
+        Some(Frame::PushPromise(promise)) => {
+          let promised_id = promise.promised_id();
+          if self.pending_promises.first_key_value().map(|(&id, _)| id)
+            != Some(promised_id)
+          {
+            stream.pending_send.push_front(buffer, promise.into());
+            stream.is_waiting_for_push_turn = true;
+            self.reclaim_all_capacity(&mut stream, counts);
+            continue;
+          }
+          self.finish_promise(promised_id, &mut stream);
+          let mut pushed = stream.store_mut().find_mut(&promised_id).unwrap();
+          pushed.is_pending_push = false;
+          // Transition stream from pending_push to pending_open
+          // if possible
+          if pushed.state.is_scheduled_reset()
+            || matches!(
+              pushed.pending_send.front(buffer),
+              Some(Frame::Reset(_))
+            )
+          {
+            self.pending_send.push(&mut pushed);
+          } else if !pushed.pending_send.is_empty() {
+            if counts.can_inc_num_send_streams() {
+              counts.inc_num_send_streams(&mut pushed);
+              self.try_assign_capacity(&mut pushed);
+              self.pending_send.push(&mut pushed);
+            } else {
+              self.queue_open(&mut pushed);
+            }
+          }
+          Frame::PushPromise(promise)
+        }
+        Some(frame) => frame.map(|_| {
+          unreachable!(
+            "Frame::map closure will only be called \
+                         on DATA frames."
+          )
+        }),
+        None => {
+          if let Some(reason) = stream.state.get_scheduled_reset() {
+            stream.set_reset(reason, Initiator::Library);
+
+            let frame = frame::Reset::new(stream.id, reason);
+            Frame::Reset(frame)
+          } else {
+            // If the stream receives a RESET from the peer, it may have
+            // had data buffered to be sent, but all the frames are cleared
+            // in clear_queue(). Instead of doing O(N) traversal through queue
+            // to remove, lets just ignore the stream here.
+            tracing::trace!("removing dangling stream from pending_send");
+            // Since this should only happen as a consequence of `clear_queue`,
+            // we must be in a closed state of some kind.
+            debug_assert!(stream.state.is_closed());
             counts.transition_after(stream, is_pending_reset);
+            continue;
+          }
         }
+      };
+
+      if !counts.peer().is_server() {
+        let is_final_upload = match &frame {
+          Frame::Data(data) => data.is_end_stream(),
+          Frame::Headers(headers) => {
+            headers.is_end_stream() && headers.pseudo().method.is_none()
+          }
+          _ => false,
+        };
+        if is_final_upload {
+          dst.begin_upload_flush(stream.id);
+          stream.is_pending_upload_flush = true;
+        }
+      }
+
+      tracing::trace!("pop_frame; frame={:?}", frame);
+
+      if cfg!(debug_assertions) && stream.state.is_idle() {
+        debug_assert!(stream.id > self.last_opened_id);
+        self.last_opened_id = stream.id;
+      }
+
+      if !stream.pending_send.is_empty() || stream.state.is_scheduled_reset() {
+        // TODO: Only requeue the sender IF it is ready to send
+        // the next frame. i.e. don't requeue it if the next
+        // frame is a data frame and the stream does not have
+        // any more capacity.
+        self.pending_send.push(&mut stream);
+      }
+
+      counts.transition_after(stream, is_pending_reset);
+
+      return Some(frame);
+    }
+  }
+
+  fn pop_pending_open<'s>(
+    &mut self,
+    store: &'s mut Store,
+    counts: &mut Counts,
+  ) -> Option<store::Ptr<'s>> {
+    tracing::trace!("schedule_pending_open");
+    // check for any pending open streams
+    if counts.can_inc_num_send_streams() {
+      if let Some(mut stream) = self.pending_open.pop(store) {
+        tracing::trace!("schedule_pending_open; stream={:?}", stream.id);
+
+        counts.inc_num_send_streams(&mut stream);
+        stream.notify_send();
+        return Some(stream);
+      }
     }
 
-    pub fn clear_pending_open(&mut self, store: &mut Store, counts: &mut Counts) {
-        while let Some(stream) = self.pending_open.pop(store) {
-            let is_pending_reset = stream.is_pending_reset_expiration();
-            counts.transition_after(stream, is_pending_reset);
-        }
-    }
-
-    fn pop_frame<B>(
-        &mut self,
-        buffer: &mut Buffer<Frame<B>>,
-        store: &mut Store,
-        max_len: usize,
-        counts: &mut Counts,
-    ) -> Option<Frame<Prioritized<B>>>
-    where
-        B: Buf,
-    {
-        let _span = tracing::trace_span!("pop_frame");
-
-        loop {
-            match self.pending_send.pop(store) {
-                Some(mut stream) => {
-                    let _span = tracing::trace_span!("popped", ?stream.id, ?stream.state);
-
-                    // It's possible that this stream, besides having data to send,
-                    // is also queued to send a reset, and thus is already in the queue
-                    // to wait for "some time" after a reset.
-                    //
-                    // To be safe, we just always ask the stream.
-                    let is_pending_reset = stream.is_pending_reset_expiration();
-
-                    tracing::trace!(is_pending_reset);
-
-                    let frame = match stream.pending_send.pop_front(buffer) {
-                        Some(Frame::Data(mut frame)) => {
-                            if let Some(reason) = stream.state.get_scheduled_reset() {
-                                // If a reset is scheduled due to cancellation or
-                                // an error, discard buffered DATA and let the `None`
-                                // arm emit the RST_STREAM on the next iteration.
-                                //
-                                // NO_ERROR is excluded. Per RFC 9113 §8.1, a NO_ERROR
-                                // stream reset may only be sent after a complete
-                                // response, which requires sending all queued DATA.
-                                if reason != Reason::NO_ERROR {
-                                    stream.pending_send.push_front(buffer, frame.into());
-                                    self.clear_queue(buffer, &mut stream);
-                                    self.reclaim_all_capacity(&mut stream, counts);
-                                    self.pending_send.push(&mut stream);
-                                    continue;
-                                }
-                            }
-
-                            // Get the amount of capacity remaining for stream's
-                            // window.
-                            let stream_capacity = stream.send_flow.available();
-                            let sz = frame.payload().remaining();
-
-                            tracing::trace!(
-                                sz,
-                                eos = frame.is_end_stream(),
-                                window = %stream_capacity,
-                                available = %stream.send_flow.available(),
-                                requested = stream.requested_send_capacity,
-                                buffered = stream.buffered_send_data,
-                                "data frame"
-                            );
-
-                            // Zero length data frames always have capacity to
-                            // be sent.
-                            if sz > 0 && stream_capacity == 0 {
-                                tracing::trace!("stream capacity is 0");
-
-                                // Ensure that the stream is waiting for
-                                // connection level capacity
-                                //
-                                // TODO: uncomment
-                                // debug_assert!(stream.is_pending_send_capacity);
-
-                                // The stream has no more capacity, this can
-                                // happen if the remote reduced the stream
-                                // window. In this case, we need to buffer the
-                                // frame and wait for a window update...
-                                stream.pending_send.push_front(buffer, frame.into());
-
-                                continue;
-                            }
-
-                            // Only send up to the max frame length
-                            let len = cmp::min(sz, max_len);
-
-                            // Only send up to the stream's window capacity
-                            let len =
-                                cmp::min(len, stream_capacity.as_size() as usize) as WindowSize;
-
-                            // There *must* be be enough connection level
-                            // capacity at this point.
-                            debug_assert!(len <= self.flow.window_size());
-
-                            // Check if the stream level window the peer knows is available. In some
-                            // scenarios, maybe the window we know is available but the window which
-                            // peer knows is not.
-                            if len > 0 && len > stream.send_flow.window_size() {
-                                stream.pending_send.push_front(buffer, frame.into());
-                                continue;
-                            }
-
-                            tracing::trace!(len, "sending data frame");
-
-                            // Update the flow control
-                            {
-                                let _span = tracing::trace_span!("updating stream flow");
-
-                                stream.send_data(len, self.max_buffer_size);
-
-                                // Assign the capacity back to the connection that
-                                // was just consumed from the stream in the previous
-                                // line.
-                                // TODO: proper error handling
-                                let _res = self.flow.assign_capacity(len);
-                                debug_assert!(_res.is_ok());
-                            }
-
-                            let (eos, len) = {
-                                let _span = tracing::trace_span!("updating connection flow");
-
-                                // TODO: proper error handling
-                                let _res = self.flow.send_data(len);
-                                debug_assert!(_res.is_ok());
-
-                                // Wrap the frame's data payload to ensure that the
-                                // correct amount of data gets written.
-
-                                let eos = frame.is_end_stream();
-                                let len = len as usize;
-
-                                if frame.payload().remaining() > len {
-                                    frame.set_end_stream(false);
-                                }
-                                (eos, len)
-                            };
-
-                            Frame::Data(frame.map(|buf| Prioritized {
-                                inner: buf.take(len),
-                                end_of_stream: eos,
-                                stream: stream.key(),
-                            }))
-                        }
-                        Some(Frame::PushPromise(pp)) => {
-                            let mut pushed =
-                                stream.store_mut().find_mut(&pp.promised_id()).unwrap();
-                            pushed.is_pending_push = false;
-                            // Transition stream from pending_push to pending_open
-                            // if possible
-                            if !pushed.pending_send.is_empty() {
-                                if counts.can_inc_num_send_streams() {
-                                    counts.inc_num_send_streams(&mut pushed);
-                                    self.pending_send.push(&mut pushed);
-                                } else {
-                                    self.queue_open(&mut pushed);
-                                }
-                            }
-                            Frame::PushPromise(pp)
-                        }
-                        Some(frame) => frame.map(|_| {
-                            unreachable!(
-                                "Frame::map closure will only be called \
-                                 on DATA frames."
-                            )
-                        }),
-                        None => {
-                            if let Some(reason) = stream.state.get_scheduled_reset() {
-                                stream.set_reset(reason, Initiator::Library);
-
-                                let frame = frame::Reset::new(stream.id, reason);
-                                Frame::Reset(frame)
-                            } else {
-                                // If the stream receives a RESET from the peer, it may have
-                                // had data buffered to be sent, but all the frames are cleared
-                                // in clear_queue(). Instead of doing O(N) traversal through queue
-                                // to remove, lets just ignore the stream here.
-                                tracing::trace!("removing dangling stream from pending_send");
-                                // Since this should only happen as a consequence of `clear_queue`,
-                                // we must be in a closed state of some kind.
-                                debug_assert!(stream.state.is_closed());
-                                counts.transition_after(stream, is_pending_reset);
-                                continue;
-                            }
-                        }
-                    };
-
-                    tracing::trace!("pop_frame; frame={:?}", frame);
-
-                    if cfg!(debug_assertions) && stream.state.is_idle() {
-                        debug_assert!(stream.id > self.last_opened_id);
-                        self.last_opened_id = stream.id;
-                    }
-
-                    if !stream.pending_send.is_empty() || stream.state.is_scheduled_reset() {
-                        // TODO: Only requeue the sender IF it is ready to send
-                        // the next frame. i.e. don't requeue it if the next
-                        // frame is a data frame and the stream does not have
-                        // any more capacity.
-                        self.pending_send.push(&mut stream);
-                    }
-
-                    counts.transition_after(stream, is_pending_reset);
-
-                    return Some(frame);
-                }
-                None => return None,
-            }
-        }
-    }
-
-    fn pop_pending_open<'s>(
-        &mut self,
-        store: &'s mut Store,
-        counts: &mut Counts,
-    ) -> Option<store::Ptr<'s>> {
-        tracing::trace!("schedule_pending_open");
-        // check for any pending open streams
-        if counts.can_inc_num_send_streams() {
-            if let Some(mut stream) = self.pending_open.pop(store) {
-                tracing::trace!("schedule_pending_open; stream={:?}", stream.id);
-
-                counts.inc_num_send_streams(&mut stream);
-                stream.notify_send();
-                return Some(stream);
-            }
-        }
-
-        None
-    }
+    None
+  }
 }
 
 // ===== impl Prioritized =====
 
 impl<B> Buf for Prioritized<B>
 where
-    B: Buf,
+  B: Buf,
 {
-    fn remaining(&self) -> usize {
-        self.inner.remaining()
-    }
+  fn remaining(&self) -> usize {
+    self.inner.remaining()
+  }
 
-    fn chunk(&self) -> &[u8] {
-        self.inner.chunk()
-    }
+  fn chunk(&self) -> &[u8] {
+    self.inner.chunk()
+  }
 
-    fn chunks_vectored<'a>(&'a self, dst: &mut [std::io::IoSlice<'a>]) -> usize {
-        self.inner.chunks_vectored(dst)
-    }
+  fn chunks_vectored<'a>(&'a self, dst: &mut [std::io::IoSlice<'a>]) -> usize {
+    self.inner.chunks_vectored(dst)
+  }
 
-    fn advance(&mut self, cnt: usize) {
-        self.inner.advance(cnt)
-    }
+  fn advance(&mut self, cnt: usize) {
+    self.inner.advance(cnt)
+  }
 }
 
 impl<B: Buf> fmt::Debug for Prioritized<B> {
-    fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
-        fmt.debug_struct("Prioritized")
-            .field("remaining", &self.inner.get_ref().remaining())
-            .field("end_of_stream", &self.end_of_stream)
-            .field("stream", &self.stream)
-            .finish()
-    }
+  fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
+    fmt
+      .debug_struct("Prioritized")
+      .field("remaining", &self.inner.get_ref().remaining())
+      .field("end_of_stream", &self.end_of_stream)
+      .field("stream", &self.stream)
+      .finish()
+  }
 }

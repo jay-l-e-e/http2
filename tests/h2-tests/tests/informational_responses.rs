@@ -50,6 +50,11 @@ async fn send_100_continue() {
         // Send final response
         let rsp = Response::builder().status(StatusCode::OK).body(()).unwrap();
         stream.send_response(rsp, true).unwrap();
+        let late = Response::builder()
+            .status(StatusCode::EARLY_HINTS)
+            .body(())
+            .unwrap();
+        assert!(stream.send_informational(late).is_err());
 
         assert!(srv.next().await.is_none());
     };
@@ -223,6 +228,20 @@ async fn invalid_informational_status_returns_error() {
         let err_msg = format!("{}", result.unwrap_err());
         assert!(err_msg.contains("invalid informational status code"));
 
+        for status in [101, 103, 204] {
+            let response = || {
+                Response::builder()
+                    .status(status)
+                    .header("content-length", "0")
+                    .body(())
+                    .unwrap()
+            };
+            assert!(stream.send_informational(response()).is_err());
+            assert!(stream.send_response(response(), false).is_err());
+        }
+        let switching = Response::builder().status(101).body(()).unwrap();
+        assert!(stream.send_informational(switching).is_err());
+
         // Send actual final response after error
         let rsp = Response::builder().status(StatusCode::OK).body(()).unwrap();
         stream.send_response(rsp, true).unwrap();
@@ -286,12 +305,10 @@ async fn client_poll_informational_responses_none() {
         });
 
         // Poll for informational responses
-        loop {
-            match poll_fn(|cx| response_future.poll_informational(cx)).await {
-                Some(Ok(rsp)) => panic!("Unexpected informational response {:?}", rsp),
-                Some(Err(e)) => panic!("Error polling informational: {:?}", e),
-                None => break,
-            }
+        match poll_fn(|cx| response_future.poll_informational(cx)).await {
+            Some(Ok(rsp)) => panic!("Unexpected informational response {:?}", rsp),
+            Some(Err(e)) => panic!("Error polling informational: {:?}", e),
+            None => {}
         }
         // Let the server continue sending responses
         sync_sender.send(()).unwrap();
@@ -358,19 +375,16 @@ async fn client_poll_informational_responses() {
 
         let response_fut = async move {
             // Poll for informational responses
-            loop {
-                match poll_fn(|cx| response_future.poll_informational(cx)).await {
-                    Some(Ok(info_response)) => {
-                        assert_eq!(info_response.status(), StatusCode::EARLY_HINTS);
-                        assert_eq!(
-                            info_response.headers().get("link").unwrap(),
-                            "</style.css>; rel=preload"
-                        );
-                        break;
-                    }
-                    Some(Err(e)) => panic!("Error polling informational: {:?}", e),
-                    None => break,
+            match poll_fn(|cx| response_future.poll_informational(cx)).await {
+                Some(Ok(info_response)) => {
+                    assert_eq!(info_response.status(), StatusCode::EARLY_HINTS);
+                    assert_eq!(
+                        info_response.headers().get("link").unwrap(),
+                        "</style.css>; rel=preload"
+                    );
                 }
+                Some(Err(e)) => panic!("Error polling informational: {:?}", e),
+                None => panic!("missing 103 response"),
             }
 
             // Get the final response
