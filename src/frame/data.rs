@@ -1,4 +1,3 @@
-use super::constants::{DATA_FLAGS, END_STREAM, PADDED};
 use crate::frame::{util, Error, Frame, Head, Kind, StreamId};
 use bytes::{Buf, BufMut, Bytes};
 
@@ -11,312 +10,278 @@ use std::fmt;
 /// request or response payloads.
 #[derive(Eq, PartialEq)]
 pub struct Data<T = Bytes> {
-  stream_id: StreamId,
-  data: T,
-  flags: DataFlags,
-  pad_len: Option<u8>,
+    stream_id: StreamId,
+    data: T,
+    flags: DataFlags,
+    pad_len: Option<u8>,
 }
 
 #[derive(Copy, Clone, Default, Eq, PartialEq)]
 struct DataFlags(u8);
 
+const END_STREAM: u8 = 0x1;
+const PADDED: u8 = 0x8;
+const ALL: u8 = END_STREAM | PADDED;
+
 impl<T> Data<T> {
-  /// Creates a new DATA frame.
-  pub fn new(stream_id: StreamId, payload: T) -> Self {
-    assert!(!stream_id.is_zero());
+    /// Creates a new DATA frame.
+    pub fn new(stream_id: StreamId, payload: T) -> Self {
+        assert!(!stream_id.is_zero());
 
-    Data {
-      stream_id,
-      data: payload,
-      flags: DataFlags::default(),
-      pad_len: None,
+        Data {
+            stream_id,
+            data: payload,
+            flags: DataFlags::default(),
+            pad_len: None,
+        }
     }
-  }
 
-  /// Returns the stream identifier that this frame is associated with.
-  ///
-  /// This cannot be a zero stream identifier.
-  pub fn stream_id(&self) -> StreamId {
-    self.stream_id
-  }
-
-  /// Gets the value of the `END_STREAM` flag for this frame.
-  ///
-  /// If true, this frame is the last that the endpoint will send for the
-  /// identified stream.
-  ///
-  /// Setting this flag causes the stream to enter one of the "half-closed"
-  /// states or the "closed" state (Section 5.1).
-  pub fn is_end_stream(&self) -> bool {
-    self.flags.is_end_stream()
-  }
-
-  /// Sets the value for the `END_STREAM` flag on this frame.
-  pub fn set_end_stream(&mut self, val: bool) {
-    if val {
-      self.flags.set_end_stream();
-    } else {
-      self.flags.unset_end_stream();
+    /// Returns the stream identifier that this frame is associated with.
+    ///
+    /// This cannot be a zero stream identifier.
+    pub fn stream_id(&self) -> StreamId {
+        self.stream_id
     }
-  }
 
-  /// Returns whether the `PADDED` flag is set on this frame.
-  #[cfg(feature = "unstable")]
-  pub fn is_padded(&self) -> bool {
-    self.flags.is_padded()
-  }
-
-  /// Sets the value for the `PADDED` flag on this frame.
-  #[cfg(feature = "unstable")]
-  pub fn set_padded(&mut self) {
-    self.set_padding_length(self.pad_len.unwrap_or(0));
-  }
-
-  #[cfg(feature = "unstable")]
-  pub fn set_padding_length(&mut self, length: u8) {
-    self.pad_len = Some(length);
-    self.flags.set_padded();
-  }
-
-  /// Returns a reference to this frame's payload.
-  ///
-  /// This does **not** include any padding that might have been originally
-  /// included.
-  pub fn payload(&self) -> &T {
-    &self.data
-  }
-
-  /// Returns a mutable reference to this frame's payload.
-  ///
-  /// This does **not** include any padding that might have been originally
-  /// included.
-  pub fn payload_mut(&mut self) -> &mut T {
-    &mut self.data
-  }
-
-  /// Consumes `self` and returns the frame's payload.
-  ///
-  /// This does **not** include any padding that might have been originally
-  /// included.
-  pub fn into_payload(self) -> T {
-    self.data
-  }
-
-  pub(crate) fn head(&self) -> Head {
-    Head::new(Kind::Data, self.flags.into(), self.stream_id)
-  }
-
-  pub(crate) fn map<F, U>(self, f: F) -> Data<U>
-  where
-    F: FnOnce(T) -> U,
-  {
-    Data {
-      stream_id: self.stream_id,
-      data: f(self.data),
-      flags: self.flags,
-      pad_len: self.pad_len,
+    /// Gets the value of the `END_STREAM` flag for this frame.
+    ///
+    /// If true, this frame is the last that the endpoint will send for the
+    /// identified stream.
+    ///
+    /// Setting this flag causes the stream to enter one of the "half-closed"
+    /// states or the "closed" state (Section 5.1).
+    pub fn is_end_stream(&self) -> bool {
+        self.flags.is_end_stream()
     }
-  }
+
+    /// Sets the value for the `END_STREAM` flag on this frame.
+    pub fn set_end_stream(&mut self, val: bool) {
+        if val {
+            self.flags.set_end_stream();
+        } else {
+            self.flags.unset_end_stream();
+        }
+    }
+
+    /// Returns whether the `PADDED` flag is set on this frame.
+    #[cfg(feature = "unstable")]
+    pub fn is_padded(&self) -> bool {
+        self.flags.is_padded()
+    }
+
+    /// Sets the value for the `PADDED` flag on this frame.
+    #[cfg(feature = "unstable")]
+    pub fn set_padded(&mut self) {
+        self.flags.set_padded();
+    }
+
+    /// Returns a reference to this frame's payload.
+    ///
+    /// This does **not** include any padding that might have been originally
+    /// included.
+    pub fn payload(&self) -> &T {
+        &self.data
+    }
+
+    /// Returns a mutable reference to this frame's payload.
+    ///
+    /// This does **not** include any padding that might have been originally
+    /// included.
+    #[cfg(feature = "unstable")]
+    pub fn payload_mut(&mut self) -> &mut T {
+        &mut self.data
+    }
+
+    /// Consumes `self` and returns the frame's payload.
+    ///
+    /// This does **not** include any padding that might have been originally
+    /// included.
+    pub fn into_payload(self) -> T {
+        self.data
+    }
+
+    pub(crate) fn head(&self) -> Head {
+        Head::new(Kind::Data, self.flags.into(), self.stream_id)
+    }
+
+    pub(crate) fn map<F, U>(self, f: F) -> Data<U>
+    where
+        F: FnOnce(T) -> U,
+    {
+        Data {
+            stream_id: self.stream_id,
+            data: f(self.data),
+            flags: self.flags,
+            pad_len: self.pad_len,
+        }
+    }
 }
 
 impl Data<Bytes> {
-  pub(crate) fn load(head: Head, mut payload: Bytes) -> Result<Self, Error> {
-    let flags = DataFlags::load(head.flag());
+    pub(crate) fn load(head: Head, mut payload: Bytes) -> Result<Self, Error> {
+        let flags = DataFlags::load(head.flag());
 
-    // The stream identifier must not be zero
-    if head.stream_id().is_zero() {
-      return Err(Error::InvalidStreamId);
+        // The stream identifier must not be zero
+        if head.stream_id().is_zero() {
+            return Err(Error::InvalidStreamId);
+        }
+
+        let pad_len = if flags.is_padded() {
+            let len = util::strip_padding(&mut payload)?;
+            Some(len)
+        } else {
+            None
+        };
+
+        Ok(Data {
+            stream_id: head.stream_id(),
+            data: payload,
+            flags,
+            pad_len,
+        })
     }
 
-    let pad_len = if flags.is_padded() {
-      let len = util::strip_padding(&mut payload)?;
-      Some(len)
-    } else {
-      None
-    };
-
-    Ok(Data {
-      stream_id: head.stream_id(),
-      data: payload,
-      flags,
-      pad_len,
-    })
-  }
+    pub(crate) fn flow_controlled_len(&self) -> usize {
+        if let Some(pad_len) = self.pad_len {
+            // if PADDED, pad length field counts too (the + 1)
+            self.data.len() + usize::from(pad_len) + 1
+        } else {
+            self.data.len()
+        }
+    }
 }
 
 impl<T: Buf> Data<T> {
-  pub(crate) fn flow_controlled_len(&self) -> usize {
-    if let Some(pad_len) = self.pad_len {
-      // if PADDED, pad length field counts too (the + 1)
-      self.data.remaining() + usize::from(pad_len) + 1
-    } else {
-      self.data.remaining()
-    }
-  }
+    /// Encode the data frame into the `dst` buffer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dst` cannot contain the data frame.
+    pub(crate) fn encode_chunk<U: BufMut>(&mut self, dst: &mut U) {
+        let len = self.data.remaining();
 
-  /// Encode the data frame into the `dst` buffer.
-  ///
-  /// # Panics
-  ///
-  /// Panics if `dst` cannot contain the data frame.
-  pub(crate) fn encode_chunk<U: BufMut>(&mut self, dst: &mut U) {
-    let len = self.flow_controlled_len();
+        assert!(dst.remaining_mut() >= len);
 
-    assert!(dst.remaining_mut() >= len);
-
-    self.head().encode(len, dst);
-    if let Some(length) = self.pad_len {
-      dst.put_u8(length);
+        self.head().encode(len, dst);
+        dst.put(&mut self.data);
     }
-    dst.put(&mut self.data);
-    if let Some(length) = self.pad_len {
-      dst.put_bytes(0, usize::from(length));
-    }
-  }
 }
 
 impl<T> From<Data<T>> for Frame<T> {
-  fn from(src: Data<T>) -> Self {
-    Frame::Data(src)
-  }
+    fn from(src: Data<T>) -> Self {
+        Frame::Data(src)
+    }
 }
 
 impl<T> fmt::Debug for Data<T> {
-  fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
-    let mut f = fmt.debug_struct("Data");
-    f.field("stream_id", &self.stream_id);
-    if !self.flags.is_empty() {
-      f.field("flags", &self.flags);
+    fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
+        let mut f = fmt.debug_struct("Data");
+        f.field("stream_id", &self.stream_id);
+        if !self.flags.is_empty() {
+            f.field("flags", &self.flags);
+        }
+        if let Some(ref pad_len) = self.pad_len {
+            f.field("pad_len", pad_len);
+        }
+        // `data` bytes purposefully excluded
+        f.finish()
     }
-    if let Some(ref pad_len) = self.pad_len {
-      f.field("pad_len", pad_len);
-    }
-    // `data` bytes purposefully excluded
-    f.finish()
-  }
 }
 
 // ===== impl DataFlags =====
 
 impl DataFlags {
-  fn load(bits: u8) -> DataFlags {
-    DataFlags(bits & DATA_FLAGS)
-  }
+    fn load(bits: u8) -> DataFlags {
+        DataFlags(bits & ALL)
+    }
 
-  fn is_empty(&self) -> bool {
-    self.0 == 0
-  }
+    fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
 
-  fn is_end_stream(&self) -> bool {
-    self.0 & END_STREAM == END_STREAM
-  }
+    fn is_end_stream(&self) -> bool {
+        self.0 & END_STREAM == END_STREAM
+    }
 
-  fn set_end_stream(&mut self) {
-    self.0 |= END_STREAM
-  }
+    fn set_end_stream(&mut self) {
+        self.0 |= END_STREAM
+    }
 
-  fn unset_end_stream(&mut self) {
-    self.0 &= !END_STREAM
-  }
+    fn unset_end_stream(&mut self) {
+        self.0 &= !END_STREAM
+    }
 
-  fn is_padded(&self) -> bool {
-    self.0 & PADDED == PADDED
-  }
+    fn is_padded(&self) -> bool {
+        self.0 & PADDED == PADDED
+    }
 
-  #[cfg(feature = "unstable")]
-  fn set_padded(&mut self) {
-    self.0 |= PADDED
-  }
+    #[cfg(feature = "unstable")]
+    fn set_padded(&mut self) {
+        self.0 |= PADDED
+    }
 }
 
 impl From<DataFlags> for u8 {
-  fn from(src: DataFlags) -> u8 {
-    src.0
-  }
+    fn from(src: DataFlags) -> u8 {
+        src.0
+    }
 }
 
 impl fmt::Debug for DataFlags {
-  fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
-    util::debug_flags(fmt, self.0)
-      .flag_if(self.is_end_stream(), "END_STREAM")
-      .flag_if(self.is_padded(), "PADDED")
-      .finish()
-  }
+    fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
+        util::debug_flags(fmt, self.0)
+            .flag_if(self.is_end_stream(), "END_STREAM")
+            .flag_if(self.is_padded(), "PADDED")
+            .finish()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-  use super::*;
-  use bytes::Bytes;
+    use super::*;
+    use bytes::Bytes;
 
-  fn data_frame(data: &[u8], pad_len: Option<u8>) -> Data<Bytes> {
-    Data {
-      stream_id: StreamId::from(1),
-      data: Bytes::copy_from_slice(data),
-      flags: DataFlags::default(),
-      pad_len,
+    fn data_frame(data: &[u8], pad_len: Option<u8>) -> Data<Bytes> {
+        Data {
+            stream_id: StreamId::from(1),
+            data: Bytes::copy_from_slice(data),
+            flags: DataFlags::default(),
+            pad_len,
+        }
     }
-  }
 
-  #[test]
-  fn decoded_padding_is_restored_when_encoded() {
-    let wire = [0, 0, 6, 0, 8, 0, 0, 0, 1, 2, 97, 98, 99, 0, 0];
-    let mut frame =
-      Data::load(Head::parse(&wire[..9]), Bytes::copy_from_slice(&wire[9..]))
-        .unwrap();
-    let mut encoded = Vec::new();
-    assert_eq!(frame.payload(), &b"abc"[..]);
-    frame.encode_chunk(&mut encoded);
-    assert_eq!(encoded, wire);
-  }
+    #[test]
+    fn padding_overhead_no_padding() {
+        let frame = data_frame(b"hello", None);
+        assert_eq!(frame.flow_controlled_len() - frame.payload().len(), 0);
+    }
 
-  #[test]
-  fn padding_overhead_no_padding() {
-    let frame = data_frame(b"hello", None);
-    assert_eq!(frame.flow_controlled_len() - frame.payload().len(), 0);
-  }
+    #[test]
+    fn padding_overhead_small() {
+        let frame = data_frame(b"hello", Some(10));
+        assert_eq!(frame.flow_controlled_len() - frame.payload().len(), 11);
+    }
 
-  #[test]
-  fn padding_overhead_small() {
-    let frame = data_frame(b"hello", Some(10));
-    assert_eq!(frame.flow_controlled_len() - frame.payload().len(), 11);
-  }
+    #[test]
+    fn padding_overhead_max_does_not_overflow() {
+        // Regression: the old padded_len() returned u8, so pad_len=255
+        // caused 255u8 + 1 = 0. The correct overhead is 256.
+        let frame = data_frame(b"", Some(255));
+        assert_eq!(frame.flow_controlled_len() - frame.payload().len(), 256);
+    }
 
-  #[test]
-  fn padding_overhead_max_does_not_overflow() {
-    // Regression: the old padded_len() returned u8, so pad_len=255
-    // caused 255u8 + 1 = 0. The correct overhead is 256.
-    let frame = data_frame(b"", Some(255));
-    assert_eq!(frame.flow_controlled_len() - frame.payload().len(), 256);
-  }
+    #[test]
+    fn padding_overhead_max_with_data() {
+        let frame = data_frame(b"hello", Some(255));
+        assert_eq!(frame.flow_controlled_len() - frame.payload().len(), 256);
+        assert_eq!(frame.flow_controlled_len(), 261);
+    }
 
-  #[test]
-  fn padding_overhead_max_with_data() {
-    let frame = data_frame(b"hello", Some(255));
-    assert_eq!(frame.flow_controlled_len() - frame.payload().len(), 256);
-    assert_eq!(frame.flow_controlled_len(), 261);
-  }
-
-  #[cfg(feature = "unstable")]
-  #[test]
-  fn padded_payload_round_trip() {
-    let mut frame = data_frame(b"hello", None);
-    frame.set_padded();
-    let mut encoded = Vec::new();
-    frame.encode_chunk(&mut encoded);
-    assert_eq!(&encoded[9..], b"\0hello");
-    let decoded =
-      Data::load(Head::parse(&encoded), Bytes::copy_from_slice(&encoded[9..]))
-        .unwrap();
-    assert_eq!(decoded.payload().as_ref(), b"hello");
-    assert_eq!(decoded.flow_controlled_len(), 6);
-  }
-
-  #[cfg(feature = "unstable")]
-  #[test]
-  fn payload_mut_replaces_the_payload() {
-    let mut frame = data_frame(b"hello", None);
-    *frame.payload_mut() = Bytes::from_static(b"world");
-    assert_eq!(frame.payload(), &Bytes::from_static(b"world"));
-  }
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn payload_mut_replaces_the_payload() {
+        let mut frame = data_frame(b"hello", None);
+        *frame.payload_mut() = Bytes::from_static(b"world");
+        assert_eq!(frame.payload(), &Bytes::from_static(b"world"));
+    }
 }

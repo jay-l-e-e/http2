@@ -17,63 +17,63 @@ use bytes::{Buf, Bytes};
 /// If the padded payload is invalid (e.g. the length of the padding is equal
 /// to the total length), returns `None`.
 pub fn strip_padding(payload: &mut Bytes) -> Result<u8, Error> {
-  let payload_len = payload.len();
-  if payload_len == 0 {
-    // If this is the case, the frame is invalid as no padding length can be
-    // extracted, even though the frame should be padded.
-    return Err(Error::BadFrameSize);
-  }
+    let payload_len = payload.len();
+    if payload_len == 0 {
+        // If this is the case, the frame is invalid as no padding length can be
+        // extracted, even though the frame should be padded.
+        return Err(Error::TooMuchPadding);
+    }
 
-  let pad_len = payload[0] as usize;
+    let pad_len = payload[0] as usize;
 
-  if pad_len >= payload_len {
-    // This is invalid: the padding length MUST be less than the
-    // total frame size.
-    return Err(Error::TooMuchPadding);
-  }
+    if pad_len >= payload_len {
+        // This is invalid: the padding length MUST be less than the
+        // total frame size.
+        return Err(Error::TooMuchPadding);
+    }
 
-  payload.advance(1);
-  payload.truncate(payload_len - pad_len - 1);
+    payload.advance(1);
+    payload.truncate(payload_len - pad_len - 1);
 
-  Ok(pad_len as u8)
+    Ok(pad_len as u8)
 }
 
 pub(super) fn debug_flags<'a, 'f: 'a>(
-  fmt: &'a mut fmt::Formatter<'f>,
-  bits: u8,
+    fmt: &'a mut fmt::Formatter<'f>,
+    bits: u8,
 ) -> DebugFlags<'a, 'f> {
-  let result = write!(fmt, "({:#x}", bits);
-  DebugFlags {
-    fmt,
-    result,
-    started: false,
-  }
+    let result = write!(fmt, "({:#x}", bits);
+    DebugFlags {
+        fmt,
+        result,
+        started: false,
+    }
 }
 
 pub(super) struct DebugFlags<'a, 'f: 'a> {
-  fmt: &'a mut fmt::Formatter<'f>,
-  result: fmt::Result,
-  started: bool,
+    fmt: &'a mut fmt::Formatter<'f>,
+    result: fmt::Result,
+    started: bool,
 }
 
 impl<'a, 'f: 'a> DebugFlags<'a, 'f> {
-  pub(super) fn flag_if(&mut self, enabled: bool, name: &str) -> &mut Self {
-    if enabled {
-      self.result = self.result.and_then(|()| {
-        let prefix = if self.started {
-          " | "
-        } else {
-          self.started = true;
-          ": "
-        };
+    pub(super) fn flag_if(&mut self, enabled: bool, name: &str) -> &mut Self {
+        if enabled {
+            self.result = self.result.and_then(|()| {
+                let prefix = if self.started {
+                    " | "
+                } else {
+                    self.started = true;
+                    ": "
+                };
 
-        write!(self.fmt, "{}{}", prefix, name)
-      });
+                write!(self.fmt, "{}{}", prefix, name)
+            });
+        }
+        self
     }
-    self
-  }
 
-  pub(super) fn finish(&mut self) -> fmt::Result {
-    self.result.and_then(|()| write!(self.fmt, ")"))
-  }
+    pub(super) fn finish(&mut self) -> fmt::Result {
+        self.result.and_then(|()| write!(self.fmt, ")"))
+    }
 }

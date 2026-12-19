@@ -12,9 +12,7 @@ pub fn byte_str(s: &str) -> h2::frame::BytesStr {
 pub async fn concat(mut body: h2::RecvStream) -> Result<Bytes, h2::Error> {
     let mut vec = Vec::new();
     while let Some(chunk) = body.data().await {
-        let chunk = chunk?;
-        body.flow_control().release_capacity(chunk.len())?;
-        vec.put(chunk);
+        vec.put(chunk?);
     }
     Ok(vec.into())
 }
