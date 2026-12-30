@@ -1,8 +1,10 @@
 mod error;
 mod framed_read;
 mod framed_write;
+mod framer_error;
 
 pub use self::error::{SendError, UserError};
+pub(crate) use self::framer_error::INVALID_CONTROL_FRAME;
 
 use self::framed_read::FramedRead;
 use self::framed_write::FramedWrite;
@@ -68,6 +70,10 @@ impl<T, B> Codec<T, B> {
     #[inline]
     pub fn set_max_recv_frame_size(&mut self, val: usize) {
         self.inner.set_max_frame_size(val)
+    }
+
+    pub(crate) fn set_client(&mut self) {
+        self.inner.set_client()
     }
 
     /// Returns the current max received frame size setting.
@@ -143,6 +149,10 @@ where
     ///
     /// TODO: Rename this to avoid conflicts with Sink::buffer
     pub fn buffer(&mut self, item: Frame<B>) -> Result<(), UserError> {
+        if let Frame::Headers(ref frame) = item {
+            self.inner.record_sent_stream_id(frame.stream_id());
+        }
+
         self.framed_write().buffer(item)
     }
 

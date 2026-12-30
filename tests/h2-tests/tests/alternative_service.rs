@@ -96,7 +96,7 @@ async fn every_alternative_service_frame_reaches_the_handler_with_the_state_of_i
 }
 
 #[tokio::test]
-async fn an_alternative_service_frame_shorter_than_its_origin_length_is_a_frame_size_error() {
+async fn an_alternative_service_frame_shorter_than_its_origin_length_is_a_protocol_error() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();
     let received = ReceivedFrames::default();
@@ -107,7 +107,12 @@ async fn an_alternative_service_frame_shorter_than_its_origin_length_is_a_frame_
 
         srv.send_bytes(&[0, 0, 3, 0xa, 0, 0, 0, 0, 0, 0, 2, b'h'])
             .await;
-        srv.recv_frame(frames::go_away(0).frame_size()).await;
+        srv.recv_frame(
+            frames::go_away(0)
+                .protocol_error()
+                .data("Framer error: 2 (INVALID_CONTROL_FRAME)."),
+        )
+        .await;
     };
 
     let builder = build_recording_client(&received);
@@ -115,7 +120,7 @@ async fn an_alternative_service_frame_shorter_than_its_origin_length_is_a_frame_
         let (_client, h2) = builder.handshake::<_, Bytes>(io).await.unwrap();
         let error = h2.await.unwrap_err();
 
-        assert_eq!(error.reason(), Some(Reason::FRAME_SIZE_ERROR));
+        assert_eq!(error.reason(), Some(Reason::PROTOCOL_ERROR));
     };
 
     join(srv, h2).await;
@@ -134,7 +139,12 @@ async fn the_reason_the_handler_refuses_a_frame_with_closes_the_connection() {
 
         srv.send_frame(build_alternative_service(0, b"https://example.com", b"h3"))
             .await;
-        srv.recv_frame(frames::go_away(0).protocol_error()).await;
+        srv.recv_frame(
+            frames::go_away(0)
+                .protocol_error()
+                .data("Framer error: 2 (INVALID_CONTROL_FRAME)."),
+        )
+        .await;
     };
 
     let mut builder = client::Builder::new();

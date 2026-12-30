@@ -128,13 +128,17 @@ impl Prioritize {
         // If the stream is waiting to be opened, nothing more to do.
         if stream.is_send_ready() {
             tracing::trace!(?stream.id, "schedule_send");
-            // Queue the stream
-            self.pending_send.push(stream);
+            self.push_pending_send(stream, task);
+        }
+    }
 
-            // Notify the connection.
-            if let Some(task) = task.take() {
-                task.wake();
-            }
+    pub fn push_pending_send(&mut self, stream: &mut store::Ptr, task: &mut Option<Waker>) {
+        // Queue the stream
+        self.pending_send.push(stream);
+
+        // Notify the connection.
+        if let Some(task) = task.take() {
+            task.wake();
         }
     }
 
@@ -286,6 +290,7 @@ impl Prioritize {
         &mut self,
         inc: WindowSize,
         stream: &mut store::Ptr,
+        is_server: bool,
     ) -> Result<(), Reason> {
         let _span = tracing::trace_span!(
             "recv_stream_window_update",
@@ -295,7 +300,17 @@ impl Prioritize {
             flow = ?stream.send_flow
         );
 
-        if stream.state.is_send_closed() && stream.buffered_send_data == 0 {
+        // Chrome resets a stream alone for an increment of 0, and for a window
+        // beyond the limit even when it has nothing left to send.
+        //
+        // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_session.cc>
+        if inc == 0 {
+            return Err(Reason::FLOW_CONTROL_ERROR);
+        }
+
+        let is_send_closed = stream.state.is_send_closed() && stream.buffered_send_data == 0;
+
+        if is_send_closed && is_server {
             // We can't send any data, so don't bother doing anything else.
             return Ok(());
         }
@@ -303,11 +318,19 @@ impl Prioritize {
         // Update the stream level flow control.
         stream.send_flow.inc_window(inc)?;
 
+        if is_send_closed {
+            return Ok(());
+        }
+
         // If the stream is waiting on additional capacity, then this will
         // assign it (if available on the connection) and notify the producer
         self.try_assign_capacity(stream);
 
         Ok(())
+    }
+
+    pub fn connection_window_size(&self) -> WindowSize {
+        self.flow.window_size()
     }
 
     pub fn recv_connection_window_update(
@@ -525,6 +548,12 @@ impl Prioritize {
 
         loop {
             if let Some(mut stream) = self.pop_pending_open(store, counts) {
+                if stream.state.is_closed() && !counts.peer().is_server() {
+                    self.clear_queue(buffer, &mut stream);
+                    counts.transition_after(stream, false);
+                    continue;
+                }
+
                 self.pending_send.push_front(&mut stream);
                 self.try_assign_capacity(&mut stream);
             }
@@ -716,6 +745,12 @@ impl Prioritize {
 
             tracing::trace!(is_pending_reset);
 
+            if stream.is_pending_open && !counts.peer().is_server() {
+                self.clear_queue(buffer, &mut stream);
+                counts.transition_after(stream, is_pending_reset);
+                continue;
+            }
+
             let frame = match stream.pending_send.pop_front(buffer) {
                 Some(Frame::Data(mut frame)) => {
                     if let Some(reason) = stream.state.get_scheduled_reset() {
@@ -872,6 +907,8 @@ impl Prioritize {
             };
 
             tracing::trace!("pop_frame; frame={:?}", frame);
+
+            stream.is_opened = true;
 
             if cfg!(debug_assertions) && stream.state.is_idle() {
                 debug_assert!(stream.id > self.last_opened_id);

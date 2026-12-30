@@ -40,3 +40,9 @@ pub const DEFAULT_RESET_STREAM_MAX: usize = 50;
 // reasonable guess of the average here.
 pub const DEFAULT_RESET_STREAM_SECS: u64 = 1;
 pub const DEFAULT_MAX_SEND_BUFFER_SIZE: usize = 1024 * 400;
+// Chrome opens this many streams until the server names its limit, and never more
+// than the maximum.
+//
+// <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_session.cc>
+pub const DEFAULT_INITIAL_MAX_SEND_STREAMS: usize = 100;
+pub const MAX_CLIENT_SEND_STREAMS: usize = 256;

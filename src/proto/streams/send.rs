@@ -279,6 +279,15 @@ impl Send {
             return;
         }
 
+        // Chrome sends nothing of a request that is given up before its HEADERS
+        // are.
+        //
+        // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_session.cc>
+        if stream.is_pending_open && !counts.peer().is_server() {
+            self.prioritize.clear_queue(buffer, stream);
+            return;
+        }
+
         // If the stream hasn't been opened yet (its initial HEADERS are still
         // sitting in `pending_open`/`pending_send`), clearing the queue would
         // drop those HEADERS and let a RST_STREAM become the first frame on an
@@ -313,6 +322,12 @@ impl Send {
     ) {
         if stream.state.is_closed() {
             // Stream is already closed, nothing more to do
+            return;
+        }
+
+        if stream.is_pending_open && !counts.peer().is_server() {
+            stream.set_reset(reason, Initiator::Library);
+            self.prioritize.push_pending_send(stream, task);
             return;
         }
 
@@ -436,6 +451,10 @@ impl Send {
         }
     }
 
+    pub fn connection_window_size(&self) -> WindowSize {
+        self.prioritize.connection_window_size()
+    }
+
     pub fn recv_connection_window_update(
         &mut self,
         frame: frame::WindowUpdate,
@@ -454,7 +473,12 @@ impl Send {
         counts: &mut Counts,
         task: &mut Option<Waker>,
     ) -> Result<(), Reason> {
-        if let Err(e) = self.prioritize.recv_stream_window_update(sz, stream) {
+        let is_server = counts.peer().is_server();
+
+        if let Err(e) = self
+            .prioritize
+            .recv_stream_window_update(sz, stream, is_server)
+        {
             tracing::debug!("recv_stream_window_update !!; err={:?}", e);
 
             self.send_reset(
@@ -472,8 +496,12 @@ impl Send {
         Ok(())
     }
 
-    pub(super) fn recv_go_away(&mut self, last_stream_id: StreamId) -> Result<(), Error> {
-        if last_stream_id > self.max_stream_id {
+    pub(super) fn recv_go_away(
+        &mut self,
+        last_stream_id: StreamId,
+        is_server: bool,
+    ) -> Result<(), Error> {
+        if last_stream_id > self.max_stream_id && is_server {
             // The remote endpoint sent a `GOAWAY` frame indicating a stream
             // that we never sent, or that we have already terminated on account
             // of previous `GOAWAY` frame. In either case, that is illegal.
@@ -488,7 +516,7 @@ impl Send {
             return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
         }
 
-        self.max_stream_id = last_stream_id;
+        self.max_stream_id = self.max_stream_id.min(last_stream_id);
         Ok(())
     }
 
@@ -536,6 +564,15 @@ impl Send {
             let old_val = self.init_window_sz;
             self.init_window_sz = val;
 
+            let is_server = counts.peer().is_server();
+            let has_window = |stream: &Stream| {
+                if is_server {
+                    !stream.state.is_send_closed() || stream.buffered_send_data > 0
+                } else {
+                    !stream.is_closed() && !stream.state.is_reset()
+                }
+            };
+
             match val.cmp(&old_val) {
                 Ordering::Less => {
                     // We must decrease the (remote) window on every open stream.
@@ -546,7 +583,7 @@ impl Send {
                     store.try_for_each(|mut stream| {
                         let stream = &mut *stream;
 
-                        if stream.state.is_send_closed() && stream.buffered_send_data == 0 {
+                        if !has_window(stream) {
                             tracing::trace!(
                                 "skipping send-closed stream; id={:?}; flow={:?}",
                                 stream.id,
@@ -612,8 +649,28 @@ impl Send {
                     let inc = val - old_val;
 
                     store.try_for_each(|mut stream| {
-                        self.recv_stream_window_update(inc, buffer, &mut stream, counts, task)
-                            .map_err(Error::library_go_away)
+                        if !has_window(&stream) {
+                            return Ok(());
+                        }
+
+                        if is_server {
+                            return self
+                                .recv_stream_window_update(inc, buffer, &mut stream, counts, task)
+                                .map_err(Error::library_go_away);
+                        }
+
+                        self.prioritize
+                            .recv_stream_window_update(inc, &mut stream, is_server)
+                            .map_err(|reason| {
+                                Error::library_go_away_data(
+                                    reason,
+                                    format!(
+                                        "New spdy::SETTINGS_INITIAL_WINDOW_SIZE value overflows \
+                                         flow control window of stream {}.",
+                                        u32::from(stream.id)
+                                    ),
+                                )
+                            })
                     })?;
                 }
                 Ordering::Equal => (),

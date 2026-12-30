@@ -2,6 +2,8 @@ use crate::{tracing, Reason};
 
 use super::*;
 
+use http::{HeaderMap, StatusCode};
+
 use std::fmt;
 use std::task::{Context, Waker};
 use std::time::Instant;
@@ -70,6 +72,8 @@ pub(super) struct Stream {
     /// Set to true when the stream is pending to be opened
     pub is_pending_open: bool,
 
+    pub is_opened: bool,
+
     /// Set to true when a push is pending for this stream
     pub is_pending_push: bool,
 
@@ -114,13 +118,20 @@ pub(super) struct Stream {
 
     /// Validate content-length headers
     pub content_length: ContentLength,
+
+    /// The status of the response, once it is received
+    pub response_status: Option<StatusCode>,
+
+    pub has_trailers: bool,
+
+    /// Trailers received ahead of the end of the stream
+    pub early_trailers: Option<HeaderMap>,
 }
 
 /// State related to validating a stream's content-length
 #[derive(Debug)]
 pub enum ContentLength {
     Omitted,
-    Head,
     Remaining(u64),
 }
 
@@ -177,6 +188,7 @@ impl Stream {
             send_capacity_inc: false,
             is_pending_open: false,
             next_open: None,
+            is_opened: false,
             is_pending_push: false,
 
             // ===== Fields related to receiving =====
@@ -194,6 +206,9 @@ impl Stream {
             push_task: None,
             pending_push_promises: store::Queue::new(),
             content_length: ContentLength::Omitted,
+            response_status: None,
+            has_trailers: false,
+            early_trailers: None,
         }
     }
 
@@ -248,6 +263,15 @@ impl Stream {
             //
             // Checking for additional buffered data lets us catch this case.
             self.buffered_send_data == 0
+    }
+
+    /// Chrome ignores the frames of a stream that is not active.
+    ///
+    /// <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_session.cc>
+    pub fn is_active(&self) -> bool {
+        (self.is_opened || self.id.is_server_initiated())
+            && !self.is_closed()
+            && !self.state.is_reset()
     }
 
     /// Returns true if the stream is no longer in use
@@ -341,10 +365,7 @@ impl Stream {
                 Some(val) => *rem = val,
                 None => return Err(()),
             },
-            ContentLength::Head if len != 0 => {
-                return Err(());
-            }
-            _ => {}
+            ContentLength::Omitted => {}
         }
 
         Ok(())
@@ -354,7 +375,7 @@ impl Stream {
         match self.content_length {
             ContentLength::Remaining(0) => Ok(()),
             ContentLength::Remaining(_) => Err(()),
-            _ => Ok(()),
+            ContentLength::Omitted => Ok(()),
         }
     }
 
@@ -439,6 +460,8 @@ impl fmt::Debug for Stream {
                 &self.pending_push_promises,
             )
             .field("content_length", &self.content_length)
+            .h2_field_some("response_status", &self.response_status)
+            .h2_field_some("early_trailers", &self.early_trailers)
             .finish()
     }
 }
@@ -486,7 +509,7 @@ impl store::Next for NextSend {
         if val {
             // ensure that stream is not queued for being opened
             // if it's being put into queue for sending data
-            debug_assert!(!stream.is_pending_open);
+            debug_assert!(!stream.is_pending_open || stream.state.is_closed());
         }
         stream.is_pending_send = val;
     }
@@ -586,13 +609,5 @@ impl store::Next for NextResetExpire {
         } else {
             stream.reset_at = None;
         }
-    }
-}
-
-// ===== impl ContentLength =====
-
-impl ContentLength {
-    pub fn is_head(&self) -> bool {
-        matches!(*self, Self::Head)
     }
 }

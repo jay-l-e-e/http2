@@ -181,9 +181,12 @@ impl Counts {
     }
 
     pub fn apply_remote_settings(&mut self, settings: &frame::Settings, is_initial: bool) {
+        let is_server = self.peer.is_server();
+
         match settings.max_concurrent_streams() {
-            Some(val) => self.max_send_streams = val as usize,
-            None if is_initial => self.max_send_streams = usize::MAX,
+            Some(val) if is_server => self.max_send_streams = val as usize,
+            Some(val) => self.max_send_streams = MAX_CLIENT_SEND_STREAMS.min(val as usize),
+            None if is_initial && is_server => self.max_send_streams = usize::MAX,
             None => {}
         }
     }

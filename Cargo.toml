@@ -3,14 +3,14 @@ name = "http2-vendit"
 # When releasing to crates.io:
 # - Update CHANGELOG.md.
 # - Create git tag
-version = "0.5.23"
+version = "0.5.24"
 license = "MIT"
 authors = [
     "0x676e67 <gngppz@gmail.com>",
     "Carl Lerche <me@carllerche.com>",
     "Sean McArthur <sean@seanmonstar.com>",
 ]
-description = "An HTTP/2 client and server that encodes headers as Chrome does"
+description = "An HTTP/2 client and server that encodes headers and answers frames as Chrome does"
 documentation = "https://docs.rs/http2-vendit"
 repository = "https://github.com/jay-l-e-e/http2"
 readme = "README.md"

@@ -60,7 +60,7 @@ async fn client_other_thread() {
 }
 
 #[tokio::test]
-async fn recv_invalid_server_stream_id() {
+async fn recv_ignored_server_stream_id() {
     h2_support::trace_init!();
 
     let mock = mock_io::Builder::new()
@@ -71,10 +71,10 @@ async fn recv_invalid_server_stream_id() {
             0xA8, 0xE9, 0x19, 0x97, 0x21, 0xE9, 0x84,
         ])
         .write(SETTINGS_ACK)
-        // Read response
+        // Read a response of a stream that no request has opened
         .read(&[0, 0, 1, 1, 5, 0, 0, 0, 2, 137])
-        // Write GO_AWAY
-        .write(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        // Read response
+        .read(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 136])
         .build();
 
     let (mut client, h2) = client::handshake(mock).await.unwrap();
@@ -88,11 +88,8 @@ async fn recv_invalid_server_stream_id() {
     tracing::info!("sending request");
     let (response, _) = client.send_request(request, true).unwrap();
 
-    // The connection errors
-    assert!(h2.await.is_err());
-
-    // The stream errors
-    assert!(response.await.is_err());
+    h2.await.expect("connection");
+    assert_eq!(response.await.expect("response").status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -398,7 +395,7 @@ async fn send_request_poll_ready_when_connection_error() {
                 .eos(),
         )
         .await;
-        srv.send_frame(frames::headers(8).response(200).eos()).await;
+        srv.send_frame(frames::headers(0).response(200).eos()).await;
     };
 
     let h2 = async move {
@@ -805,7 +802,8 @@ async fn sending_request_on_closed_connection() {
         };
 
         let poll_err = poll_fn(|cx| client.poll_ready(cx)).await.unwrap_err();
-        let msg = "connection error detected: unspecific protocol error detected";
+        let msg = "connection error detected: unspecific protocol error detected \
+                   (b\"Framer error: 1 (INVALID_STREAM_ID).\")";
         assert_eq!(poll_err.to_string(), msg);
 
         let request = Request::builder()
@@ -841,8 +839,7 @@ async fn recv_too_big_headers() {
         .await;
         srv.send_frame(frames::headers(1).response(200).eos()).await;
         srv.send_frame(frames::headers(3).response(200)).await;
-        // no reset for 1, since it's closed anyway
-        // but reset for 3, since server hasn't closed stream
+        srv.recv_frame(frames::reset(1).protocol_error()).await;
         srv.recv_frame(frames::reset(3).protocol_error()).await;
         idle_ms(10).await;
     };
@@ -1344,53 +1341,154 @@ async fn allow_empty_data_for_head() {
             .unwrap();
         let (response, _) = client.send_request(request, true).unwrap();
         let (_, mut body) = response.await.unwrap().into_parts();
-        assert_eq!(body.data().await.unwrap().unwrap(), "");
+        assert!(body.data().await.is_none());
     };
 
     join(srv, h2).await;
 }
 
 #[tokio::test]
-async fn reject_none_zero_content_length_header_with_end_stream() {
+async fn accept_answers_of_another_length_than_their_content_length() {
     h2_support::trace_init!();
-    let (io, mut srv) = mock::new();
 
-    let srv = async move {
-        let settings = srv.assert_client_handshake().await;
-        assert_default_settings!(settings);
-        srv.recv_frame(
-            frames::headers(1)
-                .request("GET", "https://example.com/")
-                .eos(),
-        )
-        .await;
-        srv.send_frame(
-            frames::headers(1)
+    for (content_length, body) in [("100", ""), ("100", "abc"), ("1", "abc"), ("many", "abc")] {
+        let (io, mut srv) = mock::new();
+
+        let srv = async move {
+            let settings = srv.assert_client_handshake().await;
+            assert_default_settings!(settings);
+            srv.recv_frame(
+                frames::headers(1)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+
+            let headers = frames::headers(1)
                 .response(200)
-                .field("content-length", 100)
-                .eos(),
-        )
-        .await;
-    };
+                .field("content-length", content_length);
 
-    let h2 = async move {
-        let (mut client, h2) = client::Builder::new()
-            .handshake::<_, Bytes>(io)
-            .await
-            .unwrap();
-        tokio::spawn(async {
-            h2.await.expect("connection failed");
-        });
+            if body.is_empty() {
+                srv.send_frame(headers.eos()).await;
+            } else {
+                srv.send_frame(headers).await;
+                srv.send_frame(frames::data(1, body).eos()).await;
+            }
+        };
+
+        let client = async move {
+            let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
+            let response = client.get("https://example.com/");
+
+            conn.drive(async move {
+                let response = response.await.expect("response");
+                assert_eq!(response.headers()["content-length"], content_length);
+                assert_eq!(
+                    util::concat(response.into_body()).await.expect("body"),
+                    body
+                );
+            })
+            .await;
+        };
+
+        join(srv, client).await;
+    }
+}
+
+#[tokio::test]
+async fn accept_an_answer_to_head_with_a_body_and_an_answer_with_the_status_101() {
+    h2_support::trace_init!();
+
+    for (method, status) in [(Method::HEAD, 200), (Method::GET, 101)] {
+        let (io, mut srv) = mock::new();
         let request = Request::builder()
-            .method(Method::GET)
+            .method(method.clone())
             .uri("https://example.com/")
             .body(())
             .unwrap();
-        let (response, _) = client.send_request(request, true).unwrap();
-        let _ = response.await.unwrap_err();
-    };
 
-    join(srv, h2).await;
+        let srv = async move {
+            let settings = srv.assert_client_handshake().await;
+            assert_default_settings!(settings);
+            srv.recv_frame(
+                frames::headers(1)
+                    .request(method.as_str(), "https://example.com/")
+                    .eos(),
+            )
+            .await;
+            srv.send_frame(frames::headers(1).response(status)).await;
+            srv.send_frame(frames::data(1, "abc").eos()).await;
+        };
+
+        let client = async move {
+            let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
+            let (response, _) = client.send_request(request, true).unwrap();
+
+            conn.drive(async move {
+                let response = response.await.expect("response");
+                assert_eq!(response.status(), status);
+                assert_eq!(
+                    util::concat(response.into_body()).await.expect("body"),
+                    "abc"
+                );
+            })
+            .await;
+        };
+
+        join(srv, client).await;
+    }
+}
+
+#[tokio::test]
+async fn refuse_transfer_encoding_alone_of_the_connection_headers_of_an_answer() {
+    h2_support::trace_init!();
+
+    for (name, value, is_refused) in [
+        ("connection", "close", false),
+        ("keep-alive", "timeout=5", false),
+        ("proxy-connection", "close", false),
+        ("upgrade", "h2,h2c", false),
+        ("te", "gzip", false),
+        ("transfer-encoding", "chunked", true),
+    ] {
+        let (io, mut srv) = mock::new();
+
+        let srv = async move {
+            let settings = srv.assert_client_handshake().await;
+            assert_default_settings!(settings);
+            srv.recv_frame(
+                frames::headers(1)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+            srv.send_frame(frames::headers(1).response(200).field(name, value).eos())
+                .await;
+
+            if is_refused {
+                srv.recv_frame(frames::reset(1).protocol_error()).await;
+            }
+        };
+
+        let client = async move {
+            let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
+            let response = client.get("https://example.com/");
+
+            conn.drive(async move {
+                match response.await {
+                    Ok(response) => assert_eq!(response.headers()[name], value),
+                    Err(_) => assert!(is_refused, "{}", name),
+                }
+            })
+            .await;
+
+            if is_refused {
+                conn.await.expect("connection");
+            }
+        };
+
+        join(srv, client).await;
+    }
 }
 
 #[tokio::test]
@@ -1570,9 +1668,13 @@ async fn invalid_connect_protocol_enabled_setting() {
         // TODO: Don't unwrap?
         srv.send(ack.into()).await.unwrap();
 
-        let frame = srv.next().await.unwrap().unwrap();
-        let go_away = assert_go_away!(frame);
-        assert_eq!(go_away.reason(), Reason::PROTOCOL_ERROR);
+        srv.recv_frame(frames::settings_ack()).await;
+        srv.recv_frame(
+            frames::go_away(0)
+                .protocol_error()
+                .data("Invalid value for spdy::SETTINGS_ENABLE_CONNECT_PROTOCOL."),
+        )
+        .await;
     };
 
     let h2 = async move {
@@ -1633,7 +1735,7 @@ async fn extended_connect_request() {
 }
 
 #[tokio::test]
-async fn rogue_server_odd_headers() {
+async fn rogue_server_odd_headers_are_ignored() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();
 
@@ -1641,22 +1743,20 @@ async fn rogue_server_odd_headers() {
         let settings = srv.assert_client_handshake().await;
         assert_default_settings!(settings);
         srv.send_frame(frames::headers(1)).await;
-        srv.recv_frame(frames::go_away(0).protocol_error()).await;
+        srv.ping_pong([1; 8]).await;
     };
 
     let h2 = async move {
         let (_client, h2) = client::handshake(io).await.unwrap();
 
-        let err = h2.await.unwrap_err();
-        assert!(err.is_go_away());
-        assert_eq!(err.reason(), Some(Reason::PROTOCOL_ERROR));
+        h2.await.expect("connection");
     };
 
     join(srv, h2).await;
 }
 
 #[tokio::test]
-async fn rogue_server_even_headers() {
+async fn rogue_server_even_headers_are_ignored() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();
 
@@ -1664,15 +1764,13 @@ async fn rogue_server_even_headers() {
         let settings = srv.assert_client_handshake().await;
         assert_default_settings!(settings);
         srv.send_frame(frames::headers(2)).await;
-        srv.recv_frame(frames::go_away(0).protocol_error()).await;
+        srv.ping_pong([1; 8]).await;
     };
 
     let h2 = async move {
         let (_client, h2) = client::handshake(io).await.unwrap();
 
-        let err = h2.await.unwrap_err();
-        assert!(err.is_go_away());
-        assert_eq!(err.reason(), Some(Reason::PROTOCOL_ERROR));
+        h2.await.expect("connection");
     };
 
     join(srv, h2).await;
@@ -1695,7 +1793,7 @@ async fn rogue_server_reused_headers() {
         .await;
         srv.send_frame(frames::headers(1).response(200).eos()).await;
         srv.send_frame(frames::headers(1)).await;
-        srv.recv_frame(frames::reset(1).stream_closed()).await;
+        srv.ping_pong([1; 8]).await;
     };
 
     let h2 = async move {
@@ -1774,8 +1872,8 @@ async fn configured_max_concurrent_send_streams_and_update_it_based_on_empty_set
         assert_eq!(h2.max_concurrent_send_streams(), 2024);
         h2.as_mut().await.unwrap();
         // If the server's initial SETTINGS frame does not include
-        // MAX_CONCURRENT_STREAMS, this should be updated to usize::MAX.
-        assert_eq!(h2.max_concurrent_send_streams(), usize::MAX);
+        // MAX_CONCURRENT_STREAMS, this should stay as it is.
+        assert_eq!(h2.max_concurrent_send_streams(), 2024);
     };
 
     join(srv, h2).await;
@@ -1852,10 +1950,10 @@ async fn receive_settings_frame_twice_with_second_one_empty() {
     let h2 = async move {
         let (_client, h2) = client::handshake(io).await.unwrap();
         let mut h2 = std::pin::pin!(h2);
-        assert_eq!(h2.max_concurrent_send_streams(), usize::MAX);
+        assert_eq!(h2.max_concurrent_send_streams(), 100);
         h2.as_mut().await.unwrap();
-        // Even though the second SETTINGS frame contained no value for
-        // MAX_CONCURRENT_STREAMS, update to usize::MAX should not happen
+        // The second SETTINGS frame contained no value for
+        // MAX_CONCURRENT_STREAMS, so the first one should be kept
         assert_eq!(h2.max_concurrent_send_streams(), 42);
     };
 
@@ -1896,17 +1994,17 @@ async fn receive_settings_frame_twice_with_second_one_non_empty() {
         // Send another SETTINGS frame with no MAX_CONCURRENT_STREAMS
         // This should not update the max_concurrent_send_streams value that
         // the client manages.
-        srv.send_frame(frames::settings().max_concurrent_streams(2024))
+        srv.send_frame(frames::settings().max_concurrent_streams(128))
             .await;
     };
 
     let h2 = async move {
         let (_client, h2) = client::handshake(io).await.unwrap();
         let mut h2 = std::pin::pin!(h2);
-        assert_eq!(h2.max_concurrent_send_streams(), usize::MAX);
+        assert_eq!(h2.max_concurrent_send_streams(), 100);
         h2.as_mut().await.unwrap();
         // The most-recently advertised value should be used
-        assert_eq!(h2.max_concurrent_send_streams(), 2024);
+        assert_eq!(h2.max_concurrent_send_streams(), 128);
     };
 
     join(srv, h2).await;
@@ -1993,69 +2091,301 @@ async fn server_drop_connection_after_go_away() {
 }
 
 #[tokio::test]
-async fn reset_before_headers_reaches_peer_without_headers() {
-    // Repro: body future errors immediately and hyper/h2 converts that into a
-    // RST_STREAM before the queued HEADERS are ever written, so the peer sees
-    // a reset for an idle stream and treats it as a PROTOCOL_ERROR.
+async fn a_request_reset_before_its_headers_never_reaches_the_peer() {
     h2_support::trace_init!();
 
-    let (io, srv) = mock::new();
+    let (io, mut srv) = mock::new();
 
-    // Server task: perform handshake then observe the first frame.
     let srv = async move {
-        let mut srv = srv;
         let settings = srv.assert_client_handshake().await;
         assert_default_settings!(settings);
-
-        let frame = tokio::time::timeout(Duration::from_secs(1), srv.next())
-            .await
-            .expect("timed out waiting for first frame")
-            .expect("unexpected EOF")
-            .expect("frame error");
-
-        match frame {
-            frame::Frame::Headers(h) if h.stream_id() == StreamId::from(1) => {
-                assert!(!h.is_end_stream());
-            }
-            frame::Frame::Reset(rst) if rst.stream_id() == StreamId::from(1) => {
-                panic!(
-                    "BUG: client sent RST_STREAM before any HEADERS on stream 1; reason={:?}",
-                    rst.reason()
-                );
-            }
-            other => panic!("unexpected first frame: {:?}", other),
-        }
+        srv.recv_frame(
+            frames::headers(3)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(3).response(200).eos()).await;
+        srv.ping_pong([1; 8]).await;
     };
 
-    // Client task: queue HEADERS, immediately reset, then drive the connection.
     let client = async move {
-        let (client, conn) = client::handshake(io).await.unwrap();
+        let (mut client, mut conn) = client::handshake(io).await.unwrap();
+        let request = Request::post("https://example.com/").body(()).unwrap();
+        let (response, mut upload) = client.send_request(request, false).unwrap();
+        upload.send_reset(Reason::INTERNAL_ERROR);
 
-        let req = Request::builder()
-            .method("POST")
-            .uri("https://example.com/")
-            .body(())
-            .unwrap();
-        let mut client = client.ready().await.expect("poll_ready");
-        let (_resp_fut, mut send_stream) = client.send_request(req, false).unwrap();
+        let next = client.get("https://example.com/");
+        assert_eq!(conn.drive(next).await.unwrap().status(), StatusCode::OK);
 
-        // Simulate body error (reqwest wraps into io::Error::Other) by resetting
-        // immediately after the stream is created.
-        send_stream.send_reset(Reason::INTERNAL_ERROR);
-
-        // Now start driving the connection so the queued frames get written.
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        // Give the connection a moment to flush frames.
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        drop(send_stream);
-        let _ = conn_task.await;
+        let error = response.await.unwrap_err();
+        assert_eq!(error.reason(), Some(Reason::INTERNAL_ERROR));
+        drop(client);
+        conn.await.expect("connection");
     };
 
     join(srv, client).await;
+}
+
+#[tokio::test]
+async fn a_request_given_up_before_its_turn_is_not_sent() {
+    h2_support::trace_init!();
+
+    for is_reset in [false, true] {
+        let (io, mut srv) = mock::new();
+
+        let srv = async move {
+            let settings = srv
+                .assert_client_handshake_with_settings(frames::settings().max_concurrent_streams(1))
+                .await;
+            assert_default_settings!(settings);
+            for id in [1, 7, 9] {
+                srv.recv_frame(
+                    frames::headers(id)
+                        .request("GET", "https://example.com/")
+                        .eos(),
+                )
+                .await;
+                srv.send_frame(frames::headers(id).response(200).eos())
+                    .await;
+            }
+            srv.ping_pong([1; 8]).await;
+        };
+
+        let client = async move {
+            let (client, mut conn) = client::Builder::new()
+                .initial_max_send_streams(1)
+                .handshake::<_, Bytes>(io)
+                .await
+                .expect("handshake");
+            let first = client.clone().get("https://example.com/");
+
+            let given_up = [(), ()].map(|()| {
+                let request = Request::post("https://example.com/").body(()).unwrap();
+                let (response, mut upload) = client.clone().send_request(request, false).unwrap();
+                upload.send_data("hello".into(), true).unwrap();
+
+                is_reset.then(|| {
+                    upload.send_reset(Reason::CANCEL);
+                    (response, upload)
+                })
+            });
+
+            let fourth = client.clone().get("https://example.com/");
+            let fifth = client.clone().get("https://example.com/");
+
+            for response in [first, fourth, fifth] {
+                assert_eq!(conn.drive(response).await.unwrap().status(), StatusCode::OK);
+            }
+
+            drop(given_up);
+            drop(client);
+            conn.await.expect("connection");
+        };
+
+        join(srv, client).await;
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_answer_resets_its_stream_alone() {
+    h2_support::trace_init!();
+
+    const GOOD_HEADER: &[u8] = b"\x40\x04good\x03yes";
+    const NEWEST_TABLE_ENTRY: &[u8] = b"\xbe";
+    const STATUS_OK: &[u8] = b"\x88";
+
+    fn header_frame(kind: u8, flags: u8, id: u8, headers: &[&[u8]]) -> Vec<u8> {
+        let block = headers.concat();
+        [
+            &[0, 0, block.len() as u8, kind, flags, 0, 0, 0, id],
+            &block[..],
+        ]
+        .concat()
+    }
+
+    for (headers, is_refused) in [
+        ([STATUS_OK, b"\x40\x03bad\x03a\nb"], true),
+        ([STATUS_OK, b"\x40\x03Bad\x01b"], true),
+        ([STATUS_OK, b"\x40\x00\x01b"], true),
+        ([STATUS_OK, b"\x40\x04:Bad\x01b"], true),
+        ([b"\x48\x03abc", b"\x40\x03bad\x01b"], true),
+        ([STATUS_OK, b"\x40\x04:new\x01b"], false),
+        ([b"\x40\x04:new\x01b", STATUS_OK], false),
+    ] {
+        for is_split in [false, true] {
+            let (io, mut srv) = mock::new();
+
+            let srv = async move {
+                let settings = srv.assert_client_handshake().await;
+                assert_default_settings!(settings);
+                for id in [1, 3] {
+                    srv.recv_frame(
+                        frames::headers(id)
+                            .request("GET", "https://example.com/")
+                            .eos(),
+                    )
+                    .await;
+                }
+
+                if is_split {
+                    srv.send_bytes(&header_frame(1, 0x1, 1, &headers)).await;
+                    srv.send_bytes(&header_frame(9, 0x4, 1, &[GOOD_HEADER]))
+                        .await;
+                } else {
+                    let headers = [headers[0], headers[1], GOOD_HEADER];
+                    srv.send_bytes(&header_frame(1, 0x5, 1, &headers)).await;
+                }
+
+                let headers = [STATUS_OK, NEWEST_TABLE_ENTRY];
+                srv.send_bytes(&header_frame(1, 0x5, 3, &headers)).await;
+
+                if is_refused {
+                    srv.recv_frame(frames::reset(1).protocol_error()).await;
+                }
+            };
+
+            let client = async move {
+                let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
+                let first = client.get("https://example.com/");
+                let second = client.get("https://example.com/");
+                let (first, second) = conn.drive(join(first, second)).await;
+
+                match first {
+                    Ok(response) => {
+                        assert!(!is_refused, "{:?}", headers);
+                        assert_eq!(response.headers()["good"], "yes");
+                    }
+                    Err(error) => {
+                        assert!(is_refused, "{:?}", headers);
+                        assert_eq!(error.reason(), Some(Reason::PROTOCOL_ERROR));
+                    }
+                }
+
+                assert_eq!(second.expect("second").headers()["good"], "yes");
+                conn.await.expect("connection");
+            };
+
+            join(srv, client).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_client_opens_no_more_streams_at_once_than_chrome() {
+    h2_support::trace_init!();
+
+    for (settings, limit) in [
+        (frames::settings(), 100),
+        (frames::settings().max_concurrent_streams(1000), 256),
+    ] {
+        let (io, mut srv) = mock::new();
+        let last = limit * 2 + 1;
+
+        let srv = async move {
+            let settings = srv.assert_client_handshake_with_settings(settings).await;
+            assert_default_settings!(settings);
+            for id in (1..last).step_by(2) {
+                srv.recv_frame(
+                    frames::headers(id)
+                        .request("GET", "https://example.com/")
+                        .eos(),
+                )
+                .await;
+            }
+            srv.ping_pong([1; 8]).await;
+            srv.send_frame(frames::headers(1).response(200).eos()).await;
+            srv.recv_frame(
+                frames::headers(last)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+            for id in (3..=last).step_by(2) {
+                srv.send_frame(frames::headers(id).response(200).eos())
+                    .await;
+            }
+        };
+
+        let client = async move {
+            let (client, mut conn) = client::handshake(io).await.expect("handshake");
+            let responses: Vec<_> = (0..=limit)
+                .map(|_| client.clone().get("https://example.com/"))
+                .collect();
+            for response in conn.drive(futures::future::join_all(responses)).await {
+                assert_eq!(response.unwrap().status(), StatusCode::OK);
+            }
+            drop(client);
+            conn.await.expect("connection");
+        };
+
+        join(srv, client).await;
+    }
+}
+
+#[tokio::test]
+async fn a_complete_answer_outlives_a_reset_of_its_upload() {
+    use tokio::sync::oneshot;
+    h2_support::trace_init!();
+
+    for (status, reason, is_kept) in [
+        (404, Reason::CANCEL, true),
+        (404, Reason::STREAM_CLOSED, true),
+        (302, Reason::CANCEL, true),
+        (200, Reason::NO_ERROR, true),
+        (200, Reason::CANCEL, false),
+        (200, Reason::STREAM_CLOSED, false),
+        (404, Reason::INTERNAL_ERROR, false),
+    ] {
+        for is_upload_queued_whole in [false, true] {
+            let (io, mut srv) = mock::new();
+            let (queued_tx, queued_rx) = oneshot::channel();
+
+            let srv = async move {
+                let settings = srv.assert_client_handshake().await;
+                assert_default_settings!(settings);
+                srv.recv_frame(frames::headers(1).request("POST", "https://example.com/"))
+                    .await;
+                srv.send_frame(frames::headers(1).response(status)).await;
+                srv.send_frame(frames::data(1, "answer").eos()).await;
+                queued_rx.await.unwrap();
+                srv.send_frame(frames::reset(1).reason(reason)).await;
+                srv.ping_pong([1; 8]).await;
+                srv.ping_pong([2; 8]).await;
+            };
+
+            let client = async move {
+                let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
+                let request = Request::post("https://example.com/").body(()).unwrap();
+                let (response, mut upload) = client.send_request(request, false).unwrap();
+                let mut body = conn.drive(response).await.unwrap().into_body();
+
+                upload
+                    .send_data("hello".into(), is_upload_queued_whole)
+                    .unwrap();
+                queued_tx.send(()).unwrap();
+                util::yield_once().await;
+
+                let reset = poll_fn(|cx| upload.poll_reset(cx));
+                assert_eq!(conn.drive(reset).await.unwrap(), reason);
+                assert_eq!(body.data().await.unwrap().unwrap(), "answer");
+
+                if is_kept {
+                    assert!(body.is_end_stream());
+                    assert!(body.data().await.is_none());
+                    assert!(body.trailers().await.unwrap().is_none());
+                } else {
+                    let error = body.data().await.unwrap().unwrap_err();
+                    assert_eq!(error.reason(), Some(reason));
+                }
+
+                drop(client);
+                conn.await.expect("connection");
+            };
+
+            join(srv, client).await;
+        }
+    }
 }
 
 const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
@@ -2079,7 +2409,7 @@ impl MockH2 for mock_io::Builder {
 /// stream in [idle] state MUST be treated as a connection error of type
 /// PROTOCOL_ERROR."
 #[tokio::test]
-async fn frame_on_pending_open_stream_is_conn_error() {
+async fn frame_on_pending_open_stream_is_ignored() {
     h2_support::trace_init!();
 
     for scenario in 0..5u8 {
@@ -2102,7 +2432,7 @@ async fn frame_on_pending_open_stream_is_conn_error() {
             idle_ms(50).await;
 
             // 4. Send a frame targeting stream 3, whose HEADERS haven't
-            //    been transmitted since it's pending. This is illegal.
+            //    been transmitted since it's pending. It is ignored.
             match scenario {
                 0 => {
                     srv.send_frame(frames::reset(3).reason(h2::Reason::NO_ERROR))
@@ -2118,8 +2448,17 @@ async fn frame_on_pending_open_stream_is_conn_error() {
                 _ => unreachable!(),
             }
 
-            // 5. Client responds with GOAWAY(PROTOCOL_ERROR).
-            srv.recv_frame(frames::go_away(0).protocol_error()).await;
+            srv.ping_pong([1; 8]).await;
+
+            // 5. Stream 3 is opened once stream 1 is closed.
+            srv.send_frame(frames::headers(1).response(200).eos()).await;
+            srv.recv_frame(
+                frames::headers(3)
+                    .request("POST", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+            srv.send_frame(frames::headers(3).response(204).eos()).await;
         };
 
         let client = async move {
@@ -2135,7 +2474,7 @@ async fn frame_on_pending_open_stream_is_conn_error() {
                 .uri("https://example.com/")
                 .body(())
                 .unwrap();
-            let (_resp1, _) = client.send_request(request, true).unwrap();
+            let (resp1, _) = client.send_request(request, true).unwrap();
             client = conn.drive(client.ready()).await.unwrap();
 
             // 2. Stream 3 is queued
@@ -2144,12 +2483,12 @@ async fn frame_on_pending_open_stream_is_conn_error() {
                 .uri("https://example.com/")
                 .body(())
                 .unwrap();
-            let (_resp3, _) = client.send_request(request, true).unwrap();
+            let (resp3, _) = client.send_request(request, true).unwrap();
 
-            // 6. Connection error propagates to poll_ready.
-            conn.drive(client.ready())
-                .await
-                .expect_err("connection error");
+            // 6. Both are answered.
+            let (resp1, resp3) = conn.drive(join(resp1, resp3)).await;
+            assert_eq!(resp1.expect("response 1").status(), 200);
+            assert_eq!(resp3.expect("response 3").status(), 204);
         };
 
         join(srv, client).await;

@@ -6,6 +6,8 @@ use crate::frame::{self, Reason, StreamId};
 use crate::proto::{self, Error, Initiator, PollReset};
 use crate::tracing;
 
+use http::StatusCode;
+
 use self::Inner::*;
 use self::Peer::*;
 
@@ -77,6 +79,9 @@ enum Peer {
 enum Cause {
     EndStream,
     Error(Error),
+
+    /// The remote reset the upload of a response that was already complete.
+    UploadReset(Reason),
 
     /// This indicates to the connection that a reset frame must be sent out
     /// once the send queue has been flushed.
@@ -256,11 +261,30 @@ impl State {
     /// # Arguments
     /// - `frame`: the received RST_STREAM frame.
     /// - `queued`: true if this stream has frames in the pending send queue.
-    pub fn recv_reset(&mut self, frame: frame::Reset, queued: bool) {
+    /// - `response_status`: the status of the response, if one was received.
+    pub fn recv_reset(
+        &mut self,
+        frame: frame::Reset,
+        queued: bool,
+        response_status: Option<StatusCode>,
+    ) {
         match self.inner {
             // If the stream is already in a `Closed` state, do nothing,
             // provided that there are no frames still in the send queue.
             Closed(..) if !queued => {}
+            // Chrome keeps a complete response when the reset that stops its
+            // upload has one of these reasons.
+            //
+            // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_session.cc>
+            HalfClosedRemote(..) | Closed(Cause::EndStream)
+                if response_status.map_or(false, |status| match frame.reason() {
+                    Reason::NO_ERROR => true,
+                    Reason::CANCEL | Reason::STREAM_CLOSED => status.as_u16() >= 300,
+                    _ => false,
+                }) =>
+            {
+                self.inner = Closed(Cause::UploadReset(frame.reason()));
+            }
             // A notionally `Closed` stream may still have queued frames in
             // the following cases:
             //
@@ -413,7 +437,10 @@ impl State {
 
     pub fn is_recv_end_stream(&self) -> bool {
         // In either case END_STREAM has been received
-        matches!(self.inner, Closed(Cause::EndStream) | HalfClosedRemote(..))
+        matches!(
+            self.inner,
+            Closed(Cause::EndStream | Cause::UploadReset(_)) | HalfClosedRemote(..)
+        )
     }
 
     pub fn is_closed(&self) -> bool {
@@ -438,7 +465,9 @@ impl State {
             Closed(Cause::ScheduledLibraryReset(reason)) => {
                 Err(proto::Error::library_go_away(reason))
             }
-            Closed(Cause::EndStream) | HalfClosedRemote(..) | ReservedLocal => Ok(false),
+            Closed(Cause::EndStream | Cause::UploadReset(_))
+            | HalfClosedRemote(..)
+            | ReservedLocal => Ok(false),
             _ => Ok(true),
         }
     }
@@ -448,7 +477,9 @@ impl State {
         match self.inner {
             Closed(Cause::Error(Error::Reset(_, reason, _)))
             | Closed(Cause::Error(Error::GoAway(_, reason, _)))
-            | Closed(Cause::ScheduledLibraryReset(reason)) => Ok(Some(reason)),
+            | Closed(Cause::ScheduledLibraryReset(reason) | Cause::UploadReset(reason)) => {
+                Ok(Some(reason))
+            }
             Closed(Cause::Error(ref e)) => Err(e.clone().into()),
             Open {
                 local: Streaming, ..

@@ -147,10 +147,11 @@ async fn window_updates_include_padded_length() {
         // the other 6 was auto-released earlier
         srv.recv_frame(frames::window_update(0, 32_774)).await;
         srv.recv_frame(frames::window_update(1, 32_774)).await;
+        srv.send_frame(frames::data(1, &payload[..]).padded()).await;
         srv.send_frame(frames::data(1, &payload[..]).padded().eos())
             .await;
         // but not double released here
-        srv.recv_frame(frames::window_update(0, 32_762)).await;
+        srv.recv_frame(frames::window_update(0, 49_146)).await;
         // and no one cares about closed stream window
     };
 
@@ -179,8 +180,10 @@ async fn window_updates_include_padded_length() {
             assert_eq!(buf.len(), PAYLOAD_LEN);
             body.flow_control().release_capacity(buf.len() * 2).unwrap();
 
-            let buf = body.data().await.unwrap().unwrap();
-            assert_eq!(buf.len(), PAYLOAD_LEN);
+            for _ in 0..2 {
+                let buf = body.data().await.unwrap().unwrap();
+                assert_eq!(buf.len(), PAYLOAD_LEN);
+            }
             drop(body);
             idle_ms(20).await;
         };
@@ -255,6 +258,9 @@ fn expand_window_calls_are_coalesced() {}
 async fn recv_data_overflows_connection_window() {
     h2_support::trace_init!();
 
+    const DESCRIPTION: &str = "delta_window_size is 128 in DecreaseRecvWindowSize, which is \
+                               larger than the receive window size of 0";
+
     let (io, mut srv) = mock::new();
 
     let mock = async move {
@@ -275,7 +281,8 @@ async fn recv_data_overflows_connection_window() {
         // this frame overflows the window!
         srv.send_frame(frames::data(1, vec![0u8; 128]).eos()).await;
         // expecting goaway for the conn, not stream
-        srv.recv_frame(frames::go_away(0).flow_control()).await;
+        srv.recv_frame(frames::go_away(0).flow_control().data(DESCRIPTION))
+            .await;
         // connection is ended by client
     };
 
@@ -295,7 +302,10 @@ async fn recv_data_overflows_connection_window() {
             let err = res.unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "connection error detected: flow-control protocol violated"
+                format!(
+                    "connection error detected: flow-control protocol violated ({:?})",
+                    Bytes::from(DESCRIPTION)
+                )
             );
         };
 
@@ -385,17 +395,15 @@ async fn stream_error_release_connection_capacity() {
                 .eos(),
         )
         .await;
-        // we're sending the wrong content-length
-        srv.send_frame(
-            frames::headers(1)
-                .response(200)
-                .field("content-length", &*(16_384 * 3).to_string()),
-        )
-        .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
         srv.send_frame(frames::data(1, vec![0; 16_384])).await;
         srv.send_frame(frames::data(1, vec![0; 16_384])).await;
-        srv.send_frame(frames::data(1, vec![0; 10]).eos()).await;
-        // mismatched content-length is a protocol error
+        srv.send_frame(frames::data(1, vec![0; 10])).await;
+        // trailers that follow other trailers are a protocol error
+        srv.send_frame(frames::headers(1).field("status", "ok"))
+            .await;
+        srv.send_frame(frames::headers(1).field("status", "ok"))
+            .await;
         srv.recv_frame(frames::reset(1).protocol_error()).await;
         // but then the capacity should be released automatically
         srv.recv_frame(frames::window_update(0, 16_384 * 2 + 10))
@@ -453,10 +461,10 @@ async fn padded_data_stream_error_releases_connection_capacity() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();
 
-    // Padded EOS frame: 1 byte pad_len + 8 bytes data + 1 byte padding.
+    // Padded frame: 1 byte pad_len + 8 bytes data + 1 byte padding.
     // flow_controlled_len = 10, payload (data only) = 8.
-    let mut padded_eos = [0u8; 10];
-    padded_eos[0] = 1;
+    let mut padded = [0u8; 10];
+    padded[0] = 1;
 
     let srv = async move {
         let settings = srv.assert_client_handshake().await;
@@ -467,18 +475,11 @@ async fn padded_data_stream_error_releases_connection_capacity() {
                 .eos(),
         )
         .await;
-        // Wrong content-length triggers a stream error on the padded EOS frame.
-        srv.send_frame(
-            frames::headers(1)
-                .response(200)
-                .field("content-length", &*(16_384 * 3).to_string()),
-        )
-        .await;
-        srv.send_frame(frames::data(1, vec![0; 16_384])).await;
-        srv.send_frame(frames::data(1, vec![0; 16_384])).await;
-        srv.send_frame(frames::data(1, &padded_eos[..]).padded().eos())
-            .await;
+        // DATA before the head of the answer is a stream error.
+        srv.send_frame(frames::data(1, &padded[..]).padded()).await;
         srv.recv_frame(frames::reset(1).protocol_error()).await;
+        srv.send_frame(frames::data(1, vec![0; 16_384])).await;
+        srv.send_frame(frames::data(1, vec![0; 16_384])).await;
         // Released capacity must include the padded frame's full
         // flow_controlled_len (10), not just its payload (8).
         srv.recv_frame(frames::window_update(0, 16_384 * 2 + 10))
@@ -487,41 +488,16 @@ async fn padded_data_stream_error_releases_connection_capacity() {
 
     let client = async move {
         let (mut client, mut conn) = client::handshake(io).await.unwrap();
-        let request = Request::builder()
-            .uri("https://http2.akamai.com/")
-            .body(())
-            .unwrap();
 
         let req = async {
-            let resp = client
-                .send_request(request, true)
-                .unwrap()
-                .0
+            let err = client
+                .get("https://http2.akamai.com/")
                 .await
-                .expect("response");
-            assert_eq!(resp.status(), StatusCode::OK);
-            let mut body = resp.into_parts().1;
-            let mut cap = body.flow_control().clone();
-            let to_release = 16_384 * 2;
-            let mut should_recv_bytes = to_release;
-            let mut should_recv_frames = 2usize;
-
-            let err = body
-                .try_for_each(|bytes| async move {
-                    should_recv_bytes -= bytes.len();
-                    should_recv_frames -= 1;
-                    if should_recv_bytes == 0 {
-                        assert_eq!(should_recv_frames, 0);
-                    }
-                    Ok(())
-                })
-                .await
-                .expect_err("body");
+                .expect_err("response");
             assert_eq!(
                 err.to_string(),
                 "stream error detected: unspecific protocol error detected"
             );
-            cap.release_capacity(to_release).expect("release_capacity");
         };
         conn.drive(req).await;
         conn.await.expect("client");
@@ -563,7 +539,8 @@ async fn padded_data_on_forgotten_stream_releases_connection_capacity() {
         // flow_controlled_len. There used to be a bug where the padded
         // frame would release only 16378 (payload) instead of 16384.
         srv.recv_frame(frames::window_update(0, 16_384 * 2)).await;
-        srv.recv_frame(frames::reset(1).stream_closed()).await;
+        // do a pingpong to ensure no other frames were sent
+        srv.ping_pong([2; 8]).await;
     };
 
     let client = async move {
@@ -941,6 +918,7 @@ async fn connection_notified_on_released_capacity() {
         srv.send_frame(frames::headers(3).response(200)).await;
 
         // Fill the connection window
+        srv.send_frame(frames::data(1, vec![0u8; 16_384])).await;
         srv.send_frame(frames::data(1, vec![0u8; 16_384]).eos())
             .await;
         idle_ms(100).await;
@@ -948,7 +926,7 @@ async fn connection_notified_on_released_capacity() {
             .await;
 
         // The window update is sent
-        srv.recv_frame(frames::window_update(0, 16_384)).await;
+        srv.recv_frame(frames::window_update(0, 32_768)).await;
 
         th1_tx.send(()).unwrap();
     });
@@ -983,9 +961,11 @@ async fn connection_notified_on_released_capacity() {
     assert_eq!(response.status(), StatusCode::OK);
     let (_, mut a) = response.into_parts();
 
-    // Get the next chunk
-    let chunk = a.data().await.unwrap();
-    assert_eq!(16_384, chunk.unwrap().len());
+    // Get the next chunks
+    for _ in 0..2 {
+        let chunk = a.data().await.unwrap();
+        assert_eq!(16_384, chunk.unwrap().len());
+    }
 
     // Get the second response
     let response = b.await.unwrap();
@@ -1000,7 +980,7 @@ async fn connection_notified_on_released_capacity() {
     idle_ms(100).await;
 
     // Release the capacity
-    a.flow_control().release_capacity(16_384).unwrap();
+    a.flow_control().release_capacity(32_768).unwrap();
 
     th1_rx.await.unwrap();
     th2_rx.await.unwrap();
@@ -1373,7 +1353,7 @@ async fn client_update_initial_window_size() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();
 
-    let window_size = frame::DEFAULT_INITIAL_WINDOW_SIZE * 2;
+    let window_size = frame::DEFAULT_INITIAL_WINDOW_SIZE * 3;
 
     let srv = async move {
         let settings = srv.assert_client_handshake().await;
@@ -1738,9 +1718,9 @@ async fn reserve_capacity_then_cancel_does_not_leak() {
 
         let srv = async move {
             let _ = srv.assert_client_handshake().await;
-            srv.recv_frame(frames::headers(1).request("POST", "https://example.com/"))
-                .await;
             if !explicit_reset {
+                srv.recv_frame(frames::headers(1).request("POST", "https://example.com/"))
+                    .await;
                 srv.send_frame(frames::headers(1).response(200)).await;
             }
             let mut data_bytes = 0;
@@ -2487,6 +2467,42 @@ async fn new_initial_window_size_capacity_not_assigned_to_unopened_streams() {
 }
 
 // ==== abusive window updates ====
+
+#[tokio::test]
+async fn an_initial_window_beyond_the_limit_is_ignored() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv
+            .assert_client_handshake_with_settings(frames::settings().initial_window_size(3))
+            .await;
+        assert_default_settings!(settings);
+        srv.send_frame(frames::settings().initial_window_size(1 << 31))
+            .await;
+        srv.recv_frame(frames::settings_ack()).await;
+        srv.ping_pong([1; 8]).await;
+        srv.recv_frame(frames::headers(1).request("POST", "https://example.com/"))
+            .await;
+        srv.recv_frame(frames::data(1, "hel")).await;
+        srv.send_frame(frames::window_update(1, 2)).await;
+        srv.recv_frame(frames::data(1, "lo").eos()).await;
+        srv.send_frame(frames::headers(1).response(200).eos()).await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
+        conn.drive(idle_ms(5)).await;
+        let request = Request::post("https://example.com/").body(()).unwrap();
+        let (response, mut upload) = client.send_request(request, false).unwrap();
+        upload.send_data("hello".into(), true).unwrap();
+        assert_eq!(conn.drive(response).await.unwrap().status(), StatusCode::OK);
+        drop(client);
+        conn.await.expect("connection");
+    };
+
+    join(srv, client).await;
+}
 
 #[tokio::test]
 async fn too_many_window_update_resets_causes_go_away() {

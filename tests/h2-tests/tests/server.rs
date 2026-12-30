@@ -8,6 +8,36 @@ const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
 const SETTINGS_ACK: &[u8] = &[0, 0, 0, 4, 1, 0, 0, 0, 0];
 
 #[tokio::test]
+async fn an_invalid_window_ends_the_connection_of_a_server() {
+    h2_support::trace_init!();
+
+    for is_setting in [false, true] {
+        let (io, mut client) = mock::new();
+
+        let client = async move {
+            let settings = client.assert_server_handshake().await;
+            assert_default_settings!(settings);
+            if is_setting {
+                client
+                    .send_frame(frames::settings().initial_window_size(1 << 31))
+                    .await;
+            } else {
+                client.send_frame(frames::window_update(1, 0)).await;
+            }
+            client.recv_frame(frames::go_away(0).protocol_error()).await;
+        };
+
+        let srv = async move {
+            let mut srv = server::handshake(io).await.expect("handshake");
+            let error = srv.next().await.unwrap().unwrap_err();
+            assert_eq!(error.reason(), Some(Reason::PROTOCOL_ERROR));
+        };
+
+        join(client, srv).await;
+    }
+}
+
+#[tokio::test]
 async fn read_preface_in_multiple_frames() {
     h2_support::trace_init!();
 

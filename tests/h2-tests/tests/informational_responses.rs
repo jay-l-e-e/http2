@@ -213,15 +213,15 @@ async fn invalid_informational_status_returns_error() {
 
         assert_eq!(req.method(), &http::Method::GET);
 
-        // Try to send invalid informational response (200 is not 1xx)
-        // This should return an error
-        let invalid_response = Response::builder().status(StatusCode::OK).body(()).unwrap();
-        let result = stream.send_informational(invalid_response);
+        // 200 is not 1xx, and HTTP/2 has no 101
+        for status in [StatusCode::OK, StatusCode::SWITCHING_PROTOCOLS] {
+            let invalid_response = Response::builder().status(status).body(()).unwrap();
+            let error = stream.send_informational(invalid_response).unwrap_err();
 
-        // Expect error for invalid status code
-        assert!(result.is_err());
-        let err_msg = format!("{}", result.unwrap_err());
-        assert!(err_msg.contains("invalid informational status code"));
+            assert!(error
+                .to_string()
+                .contains("invalid informational status code"));
+        }
 
         // Send actual final response after error
         let rsp = Response::builder().status(StatusCode::OK).body(()).unwrap();

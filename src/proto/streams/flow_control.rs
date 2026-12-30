@@ -2,30 +2,13 @@ use crate::frame::Reason;
 use crate::proto::{WindowSize, MAX_WINDOW_SIZE};
 use crate::tracing;
 
-use std::fmt;
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
-// We don't want to send WINDOW_UPDATE frames for tiny changes, but instead
-// aggregate them when the changes are significant. Many implementations do
-// this by keeping a "ratio" of the update version the allowed window size.
-//
-// While some may wish to represent this ratio as percentage, using a f32,
-// we skip having to deal with float math and stick to integers. To do so,
-// the "ratio" is represented by 2 i32s, split into the numerator and
-// denominator. For example, a 50% ratio is simply represented as 1/2.
-//
-// An example applying this ratio: If a stream has an allowed window size of
-// 100 bytes, WINDOW_UPDATE frames are scheduled when the unclaimed change
-// becomes greater than 1/2, or 50 bytes.
-const UNCLAIMED_NUMERATOR: i32 = 1;
-const UNCLAIMED_DENOMINATOR: i32 = 2;
-
-#[test]
-#[allow(clippy::assertions_on_constants)]
-fn sanity_unclaimed_ratio() {
-    assert!(UNCLAIMED_NUMERATOR < UNCLAIMED_DENOMINATOR);
-    assert!(UNCLAIMED_NUMERATOR >= 0);
-    assert!(UNCLAIMED_DENOMINATOR > 0);
-}
+/// How long a peer may wait for a WINDOW_UPDATE of less than half a window.
+const SMALL_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Copy, Clone, Debug)]
 pub struct FlowControl {
@@ -47,6 +30,12 @@ pub struct FlowControl {
     /// This can go negative if a user declares a smaller target window than
     /// the peer knows about.
     available: Window,
+
+    /// When the window the peer knows about last grew.
+    last_update: Instant,
+
+    /// Whether the released capacity is to be told to the peer.
+    is_update_due: bool,
 }
 
 impl FlowControl {
@@ -54,6 +43,8 @@ impl FlowControl {
         FlowControl {
             window_size: Window(0),
             available: Window(0),
+            last_update: Instant::now(),
+            is_update_due: false,
         }
     }
 
@@ -84,28 +75,33 @@ impl FlowControl {
         self.available.increase_by(capacity)
     }
 
-    /// If a WINDOW_UPDATE frame should be sent, returns a positive number
-    /// representing the increment to be used.
+    /// Decides after a release of capacity whether a WINDOW_UPDATE frame is
+    /// due, as Chrome does: when more than half of the whole window is
+    /// released, or when the last update is five seconds old.
     ///
-    /// If there is no available bytes to be reclaimed, or the number of
-    /// available bytes does not reach the threshold, this returns `None`.
+    /// `in_flight` is the data that is received and not yet released.
     ///
-    /// This represents pending outbound WINDOW_UPDATE frames.
-    pub fn unclaimed_capacity(&self) -> Option<WindowSize> {
-        let available = self.available;
+    /// <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_stream.cc>
+    pub fn schedule_update(&mut self, in_flight: WindowSize) -> bool {
+        let unclaimed = i64::from(self.available.0) - i64::from(self.window_size.0);
+        let limit = i64::from(self.available.0) + i64::from(in_flight);
 
-        if self.window_size >= available {
+        if unclaimed > 0
+            && (unclaimed > limit / 2 || self.last_update.elapsed() >= SMALL_UPDATE_INTERVAL)
+        {
+            self.is_update_due = true;
+        }
+
+        self.is_update_due
+    }
+
+    /// The increment of the WINDOW_UPDATE frame that is due, if one is.
+    pub fn unclaimed_capacity(&self) -> Option<WindowSize> {
+        if !self.is_update_due || self.window_size >= self.available {
             return None;
         }
 
-        let unclaimed = available.0 - self.window_size.0;
-        let threshold = self.window_size.0 / UNCLAIMED_DENOMINATOR * UNCLAIMED_NUMERATOR;
-
-        if unclaimed < threshold {
-            None
-        } else {
-            Some(unclaimed as WindowSize)
-        }
+        Some((self.available.0 - self.window_size.0) as WindowSize)
     }
 
     /// Increase the window size.
@@ -130,6 +126,8 @@ impl FlowControl {
         );
 
         self.window_size = Window(val);
+        self.last_update = Instant::now();
+        self.is_update_due = false;
         Ok(())
     }
 

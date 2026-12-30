@@ -1,5 +1,6 @@
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use h2_support::prelude::*;
+use tokio::sync::oneshot;
 
 #[tokio::test]
 async fn recv_trailers_only() {
@@ -104,8 +105,50 @@ async fn send_trailers_immediately() {
     h2.await.unwrap();
 }
 
-#[test]
-#[ignore]
-fn recv_trailers_without_eos() {
-    // This should be a protocol error?
+#[tokio::test]
+async fn recv_trailers_without_eos() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+    let (trailers_sent_tx, trailers_sent_rx) = oneshot::channel();
+    let (end_tx, end_rx) = oneshot::channel();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
+        srv.send_frame(frames::data(1, "hello")).await;
+        srv.send_frame(frames::headers(1).field("zomg", "hello"))
+            .await;
+        srv.send_frame(frames::data(1, "")).await;
+        srv.ping_pong([1; 8]).await;
+        trailers_sent_tx.send(()).unwrap();
+        end_rx.await.unwrap();
+        srv.send_frame(frames::data(1, "").eos()).await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
+        let response = client.get("https://example.com/");
+        let mut body = conn.drive(response).await.unwrap().into_body();
+        conn.drive(trailers_sent_rx).await.unwrap();
+
+        assert_eq!(body.data().await.unwrap().unwrap(), "hello");
+        assert!(!body.is_end_stream());
+        assert!(body.data().now_or_never().is_none());
+
+        end_tx.send(()).unwrap();
+        assert!(conn.drive(body.data()).await.is_none());
+        assert_eq!(body.trailers().await.unwrap().unwrap()["zomg"], "hello");
+        assert!(body.is_end_stream());
+        drop(client);
+        conn.await.expect("connection");
+    };
+
+    join(srv, client).await;
 }

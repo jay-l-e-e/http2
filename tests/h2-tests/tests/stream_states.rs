@@ -343,7 +343,7 @@ async fn errors_if_recv_frame_exceeds_max_frame_size() {
             let err = res.unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "connection error detected: frame with invalid size"
+                "connection error detected: frame with invalid size (b\"Framer error: 10 (OVERSIZED_PAYLOAD).\")"
             );
         };
 
@@ -371,7 +371,12 @@ async fn errors_if_recv_frame_exceeds_max_frame_size() {
         .await;
         srv.send_frame(frames::headers(1).response(200)).await;
         srv.send_frame(frames::data(1, vec![0; 16_385]).eos()).await;
-        srv.recv_frame(frames::go_away(0).frame_size()).await;
+        srv.recv_frame(
+            frames::go_away(0)
+                .frame_size()
+                .data("Framer error: 10 (OVERSIZED_PAYLOAD)."),
+        )
+        .await;
     };
 
     join(srv, h2).await;
@@ -488,20 +493,15 @@ async fn recv_goaway_with_higher_last_processed_id() {
         )
         .await;
         srv.send_frame(frames::go_away(1)).await;
-        // a bigger goaway? kaboom
+        // a bigger goaway changes nothing
         srv.send_frame(frames::go_away(3)).await;
-        // expecting a goaway of 0, since server never initiated a stream
-        srv.recv_frame(frames::go_away(0).protocol_error()).await;
-        //.close();
+        srv.send_frame(frames::headers(1).response(200).eos()).await;
     };
 
     let client = async move {
         let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
-        let err = conn
-            .drive(client.get("https://example.com"))
-            .await
-            .expect_err("client should error");
-        assert_eq!(err.reason(), Some(Reason::PROTOCOL_ERROR));
+        let response = conn.drive(client.get("https://example.com")).await;
+        assert_eq!(response.expect("response").status(), StatusCode::OK);
     };
 
     join(srv, client).await;
@@ -567,9 +567,9 @@ async fn skipped_stream_ids_are_implicitly_closed() {
         // send the response on a lower-numbered stream, which should be
         // implicitly closed.
         srv.send_frame(frames::headers(3).response(299)).await;
-        // however, our client choose to send a RST_STREAM because it
-        // can't tell if it had previously reset '3'.
-        srv.recv_frame(frames::reset(3).stream_closed()).await;
+        // do a pingpong to ensure no other frames were sent
+        srv.ping_pong([1; 8]).await;
+        srv.ping_pong([2; 8]).await;
         srv.send_frame(frames::headers(5).response(200).eos()).await;
     };
 
@@ -701,8 +701,8 @@ async fn rst_stream_expires() {
         srv.send_frame(frames::data(1, vec![0; 16_384]).eos()).await;
         // window capacity is returned
         srv.recv_frame(frames::window_update(0, 16_384 * 2)).await;
-        // and then stream error
-        srv.recv_frame(frames::reset(1).stream_closed()).await;
+        // do a pingpong to ensure no other frames were sent
+        srv.ping_pong([1; 8]).await;
     };
 
     let client = async move {
@@ -760,9 +760,10 @@ async fn rst_stream_max() {
         srv.send_frame(frames::data(1, vec![0; 16]).eos()).await;
         // ping pong to be sure of no goaway
         srv.ping_pong([1; 8]).await;
-        // 3 has been evicted, will get a reset
+        // 3 has been evicted, and is ignored as well
         srv.send_frame(frames::data(3, vec![0; 16]).eos()).await;
-        srv.recv_frame(frames::reset(3).stream_closed()).await;
+        srv.ping_pong([2; 8]).await;
+        srv.ping_pong([3; 8]).await;
     };
 
     let client = async move {
@@ -794,6 +795,45 @@ async fn rst_stream_max() {
         conn.drive(join(req1, req2)).await;
         conn.await;
         drop(client);
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
+async fn frames_for_a_forgotten_stream_are_ignored_and_not_counted() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
+        srv.recv_frame(frames::reset(1).cancel()).await;
+        srv.send_frame(frames::data(1, vec![0; 16_384])).await;
+        srv.send_frame(frames::data(1, vec![0; 16_384])).await;
+        srv.recv_frame(frames::window_update(0, 16_384 * 2)).await;
+        srv.send_frame(frames::headers(1).field("foo", "bar").eos())
+            .await;
+        srv.ping_pong([1; 8]).await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::Builder::new()
+            .max_concurrent_reset_streams(0)
+            .max_local_error_reset_streams(Some(0))
+            .handshake::<_, Bytes>(io)
+            .await
+            .expect("handshake");
+        let response = client.get("https://example.com/");
+        drop(conn.drive(response).await.expect("response"));
+        conn.await.expect("connection");
     };
 
     join(srv, client).await;
@@ -1127,7 +1167,7 @@ async fn srv_window_update_on_lower_stream_id() {
             frames::push_promise(7, 2).request("GET", "https://http2.akamai.com/style.css"),
         )
         .await;
-        srv.send_frame(frames::headers(7).eos()).await;
+        srv.send_frame(frames::headers(7).response(200).eos()).await;
         srv.recv_frame(frames::reset(2).cancel()).await;
         srv.send_frame(frames::window_update(5, 66666)).await;
     };
@@ -1164,7 +1204,7 @@ async fn srv_window_update_on_lower_stream_id() {
 
 // See https://github.com/hyperium/h2/issues/570
 #[tokio::test]
-async fn reset_new_stream_before_send() {
+async fn headers_of_a_new_stream_before_send_are_ignored() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();
 
@@ -1178,7 +1218,7 @@ async fn reset_new_stream_before_send() {
         )
         .await;
         srv.send_frame(frames::headers(1).response(200).eos()).await;
-        // Send unexpected headers, that depends on itself, causing a framing error.
+        // Send unexpected headers, that depends on itself.
         srv.send_bytes(&[
             0, 0, 0x6,  // len
             0x1,  // type (headers)
@@ -1189,14 +1229,13 @@ async fn reset_new_stream_before_send() {
             0x88, // HPACK :status=200
         ])
         .await;
-        srv.recv_frame(frames::reset(3).protocol_error()).await;
         srv.recv_frame(
-            frames::headers(5)
+            frames::headers(3)
                 .request("GET", "https://example.com/")
                 .eos(),
         )
         .await;
-        srv.send_frame(frames::headers(5).response(200).eos()).await;
+        srv.send_frame(frames::headers(3).response(200).eos()).await;
     };
 
     let client = async move {

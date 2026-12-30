@@ -151,12 +151,6 @@ pub enum Error {
     /// length of the payload.
     TooMuchPadding,
 
-    /// An invalid setting value was provided
-    InvalidSettingValue,
-
-    /// An invalid window update value
-    InvalidWindowUpdateValue,
-
     /// The payload length specified by the frame header was not the
     /// value necessary for the specific frame type.
     InvalidPayloadLength,

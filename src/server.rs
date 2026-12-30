@@ -123,7 +123,7 @@ use crate::{tracing, FlowControl, PingPong, RecvStream, SendStream};
 #[cfg(feature = "tracing")]
 use ::tracing::instrument::{Instrument, Instrumented};
 use bytes::{Buf, Bytes};
-use http::{HeaderMap, Method, Request, Response};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -1187,8 +1187,12 @@ impl<B: Buf> SendResponse<B> {
             stream_id
         );
 
-        // Validate that this is an informational response (1xx status code)
-        if !response.status().is_informational() {
+        // HTTP/2 has no status 101.
+        //
+        // <https://datatracker.ietf.org/doc/html/rfc9113#section-8.6>
+        if !response.status().is_informational()
+            || response.status() == StatusCode::SWITCHING_PROTOCOLS
+        {
             tracing::trace!(
                 "invalid informational status code: {} on stream: {:?}",
                 status,

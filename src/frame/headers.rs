@@ -202,6 +202,9 @@ struct HeaderBlock {
     /// Set to true if decoding went over the max header list size.
     is_over_size: bool,
 
+    /// Set to true if a header makes the message malformed.
+    is_malformed: bool,
+
     /// Pseudo headers, these are broken out as they must be sent as part of the
     /// headers frame.
     pseudo: Pseudo,
@@ -230,6 +233,7 @@ impl Headers {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
+                is_malformed: false,
                 pseudo,
             },
             flags: HeadersFlag::default(),
@@ -247,6 +251,7 @@ impl Headers {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
+                is_malformed: false,
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -284,10 +289,6 @@ impl Headers {
             }
             let stream_dep = StreamDependency::load(&src[..5])?;
 
-            if stream_dep.dependency_id() == head.stream_id() {
-                return Err(Error::InvalidDependencyId);
-            }
-
             // Drop the next 5 bytes
             src.advance(5);
 
@@ -312,6 +313,7 @@ impl Headers {
                 fields: HeaderMap::new(),
                 field_size: 0,
                 is_over_size: false,
+                is_malformed: false,
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -326,6 +328,15 @@ impl Headers {
         max_header_list_size: usize,
         decoder: &mut hpack::Decoder,
     ) -> Result<(), Error> {
+        let dependency_id = self
+            .stream_dep
+            .as_ref()
+            .map(StreamDependency::dependency_id);
+
+        if dependency_id == Some(self.stream_id) && !decoder.is_client() {
+            return Err(Error::InvalidDependencyId);
+        }
+
         self.header_block.load(src, max_header_list_size, decoder)
     }
 
@@ -372,7 +383,7 @@ impl Headers {
         self.stream_dep = Some(stream_dep);
     }
 
-    /// Whether it has status 1xx
+    /// Whether another head follows it
     pub(crate) fn is_informational(&self) -> bool {
         self.header_block.pseudo.is_informational()
     }
@@ -483,6 +494,7 @@ impl PushPromise {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
+                is_malformed: false,
                 pseudo,
             },
             promised_id,
@@ -551,7 +563,7 @@ impl PushPromise {
             src.advance(1);
         }
 
-        if src.len() < 5 {
+        if src.len() < 4 {
             return Err(Error::MalformedMessage);
         }
 
@@ -574,6 +586,7 @@ impl PushPromise {
                 fields: HeaderMap::new(),
                 field_size: 0,
                 is_over_size: false,
+                is_malformed: false,
                 pseudo: Pseudo::default(),
             },
             promised_id,
@@ -759,10 +772,14 @@ impl Pseudo {
         self.order = order;
     }
 
-    /// Whether it has status 1xx
+    /// Whether another head follows it. Chrome takes the status 101 for the
+    /// head of the answer.
+    ///
+    /// <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_stream.cc>
     pub(crate) fn is_informational(&self) -> bool {
-        self.status
-            .map_or(false, |status| status.is_informational())
+        self.status.map_or(false, |status| {
+            status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS
+        })
     }
 }
 
@@ -987,11 +1004,22 @@ impl HeaderBlock {
         decoder: &mut hpack::Decoder,
     ) -> Result<(), Error> {
         let mut reg = !self.fields.is_empty();
-        let mut malformed = false;
         let mut header_list_way_too_large = false;
         let mut headers_size = self.calculate_header_list_size();
-        let max_header_list_abuse_size =
-            max_header_list_size.saturating_mul(MAX_HEADER_LIST_ABUSE_MULTIPLIER);
+        let is_client = decoder.is_client();
+
+        // Chrome takes a header list of exactly the limit and refuses a larger
+        // answer alone, however large it is.
+        //
+        // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/header_coalescer.cc>
+        let (max_header_list_size, max_header_list_abuse_size) = if is_client {
+            (max_header_list_size.saturating_add(1), usize::MAX)
+        } else {
+            (
+                max_header_list_size,
+                max_header_list_size.saturating_mul(MAX_HEADER_LIST_ABUSE_MULTIPLIER),
+            )
+        };
 
         macro_rules! check_size {
             () => {{
@@ -1013,10 +1041,10 @@ impl HeaderBlock {
             ($field:ident, $val:expr) => {{
                 if reg {
                     tracing::trace!("load_hpack; header malformed -- pseudo not at head of block");
-                    malformed = true;
-                } else if self.pseudo.$field.is_some() {
+                    self.is_malformed = true;
+                } else if !is_client && self.pseudo.$field.is_some() {
                     tracing::trace!("load_hpack; header malformed -- repeated pseudo");
-                    malformed = true;
+                    self.is_malformed = true;
                 } else {
                     let __val = $val;
                     headers_size +=
@@ -1044,21 +1072,21 @@ impl HeaderBlock {
                 Field { name, value } => {
                     // Connection level header fields are not supported and must
                     // result in a protocol error.
-
-                    if name == header::CONNECTION
-                        || name == header::TRANSFER_ENCODING
-                        || name == header::UPGRADE
-                        || name == "keep-alive"
-                        || name == "proxy-connection"
+                    if !is_client
+                        && (name == header::CONNECTION
+                            || name == header::TRANSFER_ENCODING
+                            || name == header::UPGRADE
+                            || name == "keep-alive"
+                            || name == "proxy-connection")
                     {
                         tracing::trace!("load_hpack; connection level header");
-                        malformed = true;
-                    } else if name == header::TE && value != "trailers" {
+                        self.is_malformed = true;
+                    } else if !is_client && name == header::TE && value != "trailers" {
                         tracing::trace!(
                             "load_hpack; TE header not set to trailers; val={:?}",
                             value
                         );
-                        malformed = true;
+                        self.is_malformed = true;
                     } else {
                         reg = true;
 
@@ -1083,7 +1111,36 @@ impl HeaderBlock {
                 Scheme(v) => set_pseudo!(scheme, v),
                 Path(v) => set_pseudo!(path, v),
                 Protocol(v) => set_pseudo!(protocol, v),
+                Status(_) if self.pseudo.status.is_some() => {
+                    tracing::trace!("load_hpack; header malformed -- repeated status");
+                    self.is_malformed = true;
+                }
                 Status(v) => set_pseudo!(status, v),
+                Malformed { name, value } => {
+                    // Chrome skips a pseudo header that it does not know.
+                    //
+                    // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_http_utils.cc>
+                    let is_unknown_pseudo = is_client
+                        && !reg
+                        && name
+                            .strip_prefix(b":")
+                            .map_or(false, |name| HeaderName::from_lowercase(name).is_ok())
+                        && HeaderValue::from_bytes(&value).is_ok();
+
+                    if is_unknown_pseudo {
+                        let header_size = decoded_header_size(name.len(), value.len());
+
+                        self.field_size += header_size;
+                        headers_size += header_size;
+
+                        if check_size!().is_break() {
+                            return ControlFlow::Break(());
+                        }
+                    } else {
+                        tracing::trace!("load_hpack; malformed header; name={:?}", name);
+                        self.is_malformed = true;
+                    }
+                }
             }
 
             ControlFlow::Continue(())
@@ -1102,7 +1159,7 @@ impl HeaderBlock {
             return Err(Error::HeaderListWayTooLarge);
         }
 
-        if malformed {
+        if self.is_malformed || is_client && self.is_over_size {
             tracing::trace!("malformed message");
             return Err(Error::MalformedMessage);
         }

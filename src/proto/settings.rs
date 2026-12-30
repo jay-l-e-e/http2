@@ -15,6 +15,7 @@ pub(crate) struct Settings {
     /// Whether the connection has received the initial SETTINGS frame from the
     /// remote peer.
     has_received_remote_initial_settings: bool,
+    remote_no_rfc7540_priorities: u32,
 }
 
 #[derive(Debug)]
@@ -36,12 +37,43 @@ impl Settings {
             local: Local::WaitingAck(local),
             remote: None,
             has_received_remote_initial_settings: false,
+            remote_no_rfc7540_priorities: 0,
         }
+    }
+
+    pub(crate) fn apply_local_settings<T, B, C, P>(
+        &self,
+        codec: &mut Codec<T, B>,
+        streams: &mut Streams<C, P>,
+    ) -> Result<(), Error>
+    where
+        T: AsyncWrite + Unpin,
+        B: Buf,
+        C: Buf,
+        P: Peer,
+    {
+        if let Local::WaitingAck(local) = &self.local {
+            if let Some(max) = local.max_frame_size() {
+                codec.set_max_recv_frame_size(max as usize);
+            }
+
+            if let Some(max) = local.max_header_list_size() {
+                codec.set_max_recv_header_list_size(max as usize);
+            }
+
+            if let Some(val) = local.header_table_size() {
+                codec.set_recv_header_table_size(val as usize);
+            }
+
+            streams.apply_local_settings(local)?;
+        }
+
+        Ok(())
     }
 
     pub(crate) fn recv_settings<T, B, C, P>(
         &mut self,
-        frame: frame::Settings,
+        mut frame: frame::Settings,
         codec: &mut Codec<T, B>,
         streams: &mut Streams<C, P>,
     ) -> Result<(), Error>
@@ -53,25 +85,17 @@ impl Settings {
     {
         if frame.is_ack() {
             match &self.local {
-                Local::WaitingAck(local) => {
-                    tracing::debug!("received settings ACK; applying {:?}", local);
+                Local::WaitingAck(_) => {
+                    tracing::debug!("received settings ACK; applying {:?}", self.local);
 
-                    if let Some(max) = local.max_frame_size() {
-                        codec.set_max_recv_frame_size(max as usize);
-                    }
-
-                    if let Some(max) = local.max_header_list_size() {
-                        codec.set_max_recv_header_list_size(max as usize);
-                    }
-
-                    if let Some(val) = local.header_table_size() {
-                        codec.set_recv_header_table_size(val as usize);
-                    }
-
-                    streams.apply_local_settings(local)?;
+                    self.apply_local_settings(codec, streams)?;
                     self.local = Local::Synced;
                     Ok(())
                 }
+                // Chrome ignores such an ACK.
+                //
+                // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_session.cc>
+                Local::ToSend(..) | Local::Synced if !P::r#dyn().is_server() => Ok(()),
                 Local::ToSend(..) | Local::Synced => {
                     // We haven't sent any SETTINGS frames to be ACKed, so
                     // this is very bizarre! Remote is either buggy or malicious.
@@ -83,6 +107,14 @@ impl Settings {
             // We always ACK before reading more frames, so `remote` should
             // always be none!
             assert!(self.remote.is_none());
+
+            if !P::r#dyn().is_server() {
+                frame.drop_ignored_values();
+            } else if !frame.is_valid() {
+                proto_err!(conn: "received invalid settings; {:?}", frame);
+                return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+            }
+
             self.remote = Some(frame);
             Ok(())
         }
@@ -107,6 +139,40 @@ impl Settings {
         let has_received = self.has_received_remote_initial_settings;
         self.has_received_remote_initial_settings = true;
         !has_received
+    }
+
+    /// Checks what Chrome checks once it has acknowledged the settings.
+    ///
+    /// <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_session.cc>
+    fn check_remote_settings(
+        &mut self,
+        settings: &frame::Settings,
+        is_initial: bool,
+        is_connect_protocol_enabled: bool,
+    ) -> Result<(), Error> {
+        let connect_protocol = settings.enable_connect_protocol();
+        let no_priorities = settings.no_rfc7540_priorities();
+
+        if is_initial {
+            self.remote_no_rfc7540_priorities = no_priorities.unwrap_or(0);
+        }
+
+        let description = if connect_protocol.map_or(false, |value| {
+            value > 1 || value == 0 && is_connect_protocol_enabled
+        }) {
+            "Invalid value for spdy::SETTINGS_ENABLE_CONNECT_PROTOCOL."
+        } else if no_priorities.map_or(false, |value| value > 1) {
+            "Invalid value for spdy::SETTINGS_DEPRECATE_HTTP2_PRIORITIES."
+        } else if no_priorities.map_or(false, |value| value != self.remote_no_rfc7540_priorities) {
+            "spdy::SETTINGS_DEPRECATE_HTTP2_PRIORITIES value changed after first SETTINGS frame."
+        } else {
+            return Ok(());
+        };
+
+        Err(Error::library_go_away_data(
+            Reason::PROTOCOL_ERROR,
+            description,
+        ))
     }
 
     pub(crate) fn poll_send<T, B, C, P>(
@@ -135,6 +201,13 @@ impl Settings {
             tracing::trace!("ACK sent; applying settings");
 
             let is_initial = self.mark_remote_initial_settings_as_received();
+
+            if !P::r#dyn().is_server() {
+                let is_enabled = streams.is_extended_connect_protocol_enabled();
+
+                self.check_remote_settings(&settings, is_initial, is_enabled)?;
+            }
+
             streams.apply_remote_settings(&settings, is_initial)?;
 
             if let Some(val) = settings.header_table_size() {

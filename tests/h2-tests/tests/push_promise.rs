@@ -143,7 +143,12 @@ async fn recv_push_when_push_disabled_is_conn_error() {
         )
         .await;
         srv.send_frame(frames::headers(1).response(200).eos()).await;
-        srv.recv_frame(frames::go_away(0).protocol_error()).await;
+        srv.recv_frame(
+            frames::go_away(0)
+                .protocol_error()
+                .data("PUSH_PROMISE received"),
+        )
+        .await;
     };
 
     let h2 = async move {
@@ -163,7 +168,7 @@ async fn recv_push_when_push_disabled_is_conn_error() {
             let err = res.unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "connection error detected: unspecific protocol error detected"
+                "connection error detected: unspecific protocol error detected (b\"PUSH_PROMISE received\")"
             );
         };
 
@@ -248,9 +253,7 @@ async fn recv_push_promise_over_max_header_list_size() {
             frames::push_promise(1, 2).request("GET", "https://http2.akamai.com/style.css"),
         )
         .await;
-        srv.recv_frame(frames::reset(2).protocol_error()).await;
-        srv.send_frame(frames::headers(1).response(200).eos()).await;
-        idle_ms(10).await;
+        srv.recv_frame(frames::reset(1).protocol_error()).await;
     };
 
     let client = async move {
@@ -265,13 +268,13 @@ async fn recv_push_promise_over_max_header_list_size() {
             .unwrap();
 
         let req = async move {
-            let resp = client
+            let error = client
                 .send_request(request, true)
                 .expect("send_request")
                 .0
                 .await
-                .expect("response");
-            assert_eq!(resp.status(), StatusCode::OK);
+                .expect_err("response");
+            assert_eq!(error.reason(), Some(Reason::PROTOCOL_ERROR));
         };
 
         conn.drive(req).await;

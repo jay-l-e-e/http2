@@ -1,53 +1,22 @@
-# http2
-
-A Tokio aware, HTTP/2 client & server implementation for Rust.
+# Fork of http2 That Behaves as Chrome Does
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Crates.io](https://img.shields.io/crates/v/http2.svg)](https://crates.io/crates/http2)
-[![Documentation](https://docs.rs/http2/badge.svg)][dox]
+[![Crates.io](https://img.shields.io/crates/v/http2-vendit.svg)](https://crates.io/crates/http2-vendit)
+[![Documentation](https://docs.rs/http2-vendit/badge.svg)][dox]
+
+An HTTP/2 client & server for [Tokio](https://tokio.rs), a fork of [http2](https://github.com/0x676e67/http2), which is a fork of [h2](https://github.com/hyperium/h2).
+
+`http2` orders the pseudo headers and the settings of a connection as a browser does. This fork also encodes the header block itself as Chrome does (which headers enter the dynamic table, how a cookie header is split and which values are compressed) and answers the frames of a server as Chrome does. It is needed until `http2` does both.
 
 More information about this crate can be found in the [crate documentation][dox].
 
-[dox]: https://docs.rs/http2
-
-## Features
-
-- Client and server HTTP/2 implementation.
-- Implements the full HTTP/2 specification.
-- Passes [h2spec](https://github.com/summerwind/h2spec).
-- Focus on performance and correctness.
-- Built on [Tokio](https://tokio.rs).
-
-## Non-goals
-
-This crate focuses solely on implementing the HTTP/2 specification. It supports client-side processing based on the original [h2](https://github.com/hyperium/h2) branch, including:
-
-- Pseudo-header permutation for headers frame
-- Experimental and permuted settings frame support
-- Priority frame support (client-side only)
-- Major multi-core concurrency boost for client and server
-
-This crate is now used by [wreq](https://github.com/0x676e67/wreq), which will provide all of these features.
+[dox]: https://docs.rs/http2-vendit
 
 ## Usage
 
-To use `http2`, first add this to your `Cargo.toml`:
+The library keeps the name `http2`:
 
 ```toml
 [dependencies]
-http2 = "0.5"
+http2 = { package = "http2-vendit", version = "0.5" }
 ```
-
-Next, add this to your crate:
-
-```rust
-use http2::server::Connection;
-
-fn main() {
-    // ...
-}
-```
-
-## Accolades
-
-The project is based on a fork of [h2](https://github.com/hyperium/h2).

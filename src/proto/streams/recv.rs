@@ -53,7 +53,9 @@ pub(super) struct Recv {
     buffer: Buffer<Event>,
 
     /// Refused StreamId, this represents a frame that must be sent out.
-    refused: Option<StreamId>,
+    refused: Option<(StreamId, Reason)>,
+
+    is_server: bool,
 
     /// If push promises are allowed to be received.
     is_push_enabled: bool,
@@ -107,6 +109,7 @@ impl Recv {
             reset_duration: config.local_reset_duration,
             buffer: Buffer::new(),
             refused: None,
+            is_server: peer.is_server(),
             is_push_enabled: config.local_push_enabled,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
         }
@@ -144,11 +147,15 @@ impl Recv {
         self.next_stream_id = id.next_id();
 
         if !counts.can_inc_num_recv_streams() {
-            self.refused = Some(id);
+            self.refuse(id, Reason::REFUSED_STREAM);
             return Ok(None);
         }
 
         Ok(Some(id))
+    }
+
+    pub fn refuse(&mut self, id: StreamId, reason: Reason) {
+        self.refused = Some((id, reason));
     }
 
     /// Transition the stream state based on receiving headers
@@ -161,6 +168,22 @@ impl Recv {
         counts: &mut Counts,
     ) -> Result<(), RecvHeaderBlockError<Option<Box<frame::Headers>>>> {
         tracing::trace!("opening stream; init_window={}", self.init_window_sz);
+
+        // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_stream.cc>
+        if !self.is_server {
+            let is_malformed = if frame.is_informational() {
+                frame.is_end_stream()
+            } else {
+                frame.pseudo().status.is_none()
+                    || frame.fields().contains_key(http::header::TRANSFER_ENCODING)
+            };
+
+            if is_malformed {
+                proto_err!(stream: "recv_headers: malformed response; stream={:?}", stream.id);
+                return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
+            }
+        }
+
         let is_initial = stream.state.recv_open(&frame)?;
 
         if is_initial {
@@ -173,7 +196,11 @@ impl Recv {
             counts.inc_num_recv_streams(stream);
         }
 
-        if !stream.content_length.is_head() {
+        // Chrome shows an answer whose `content-length` is not the length of
+        // its DATA, or no number.
+        //
+        // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_http_stream.cc>
+        if counts.peer().is_server() {
             use super::stream::ContentLength;
             use http::header;
 
@@ -249,6 +276,8 @@ impl Recv {
         }
 
         if !pseudo.is_informational() {
+            stream.response_status = pseudo.status;
+
             let message = counts
                 .peer()
                 .convert_poll_message(pseudo, fields, stream_id)?;
@@ -413,6 +442,36 @@ impl Recv {
         frame: frame::Headers,
         stream: &mut store::Ptr,
     ) -> Result<(), Error> {
+        // Chrome counts a header block after the end of the stream as trailers,
+        // while it still sends the request.
+        //
+        // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_stream.cc>
+        if !self.is_server {
+            if stream.has_trailers {
+                proto_err!(stream: "recv_trailers: repeated trailers; stream={:?}", stream.id);
+                return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
+            }
+
+            stream.has_trailers = true;
+
+            if stream.state.is_recv_end_stream() {
+                return if frame.is_end_stream() {
+                    Err(Error::library_reset(stream.id, Reason::STREAM_CLOSED))
+                } else {
+                    Ok(())
+                };
+            }
+        }
+
+        // Chrome waits for the end of the stream after trailers without
+        // END_STREAM.
+        //
+        // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_stream.cc>
+        if !frame.is_end_stream() {
+            stream.early_trailers = Some(frame.into_fields());
+            return Ok(());
+        }
+
         // Transition the state
         stream.state.recv_close()?;
 
@@ -448,7 +507,7 @@ impl Recv {
         let _res = self.flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
-        if self.flow.unclaimed_capacity().is_some() {
+        if self.flow.schedule_update(self.in_flight_data) {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -478,7 +537,9 @@ impl Recv {
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
-        if stream.recv_flow.unclaimed_capacity().is_some() {
+        let in_flight = stream.in_flight_recv_data;
+
+        if stream.recv_flow.schedule_update(in_flight) {
             // Queue the stream for sending the WINDOW_UPDATE frame.
             self.pending_window_updates.push(stream);
 
@@ -553,7 +614,7 @@ impl Recv {
         // If changing the target capacity means we gained a bunch of capacity,
         // enough that we went over the update threshold, then schedule sending
         // a connection WINDOW_UPDATE.
-        if self.flow.unclaimed_capacity().is_some() {
+        if self.flow.schedule_update(self.in_flight_data) {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -651,7 +712,7 @@ impl Recv {
 
         let is_ignoring_frame = stream.state.is_local_error();
 
-        if !is_ignoring_frame && !stream.state.is_recv_streaming() {
+        if self.is_server && !is_ignoring_frame && !stream.state.is_recv_streaming() {
             // TODO: There are cases where this can be a stream error of
             // STREAM_CLOSED instead...
 
@@ -679,6 +740,22 @@ impl Recv {
         // Ensure that there is enough capacity on the connection before acting
         // on the stream.
         self.consume_connection_window(sz)?;
+
+        // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_stream.cc>
+        if !self.is_server {
+            let has_content = !frame.payload().is_empty();
+            let is_noticed = has_content || frame.is_end_stream();
+
+            if is_noticed && stream.state.is_recv_headers() || has_content && stream.has_trailers {
+                proto_err!(stream: "recv_data: DATA out of order; stream={:?}", stream.id);
+                return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
+            }
+
+            if is_noticed && stream.state.is_recv_end_stream() {
+                proto_err!(stream: "recv_data: DATA after the end; stream={:?}", stream.id);
+                return Err(Error::library_reset(stream.id, Reason::STREAM_CLOSED));
+            }
+        }
 
         if stream.recv_flow.window_size() < sz {
             // http://httpwg.org/specs/rfc7540.html#WINDOW_UPDATE
@@ -751,10 +828,22 @@ impl Recv {
             debug_assert!(_res.is_ok());
         }
 
-        let event = Event::Data(frame.into_payload());
+        let is_end_stream = frame.is_end_stream();
 
         // Push the frame onto the recv buffer
-        stream.pending_recv.push_back(&mut self.buffer, event);
+        if self.is_server || !frame.payload().is_empty() {
+            let event = Event::Data(frame.into_payload());
+            stream.pending_recv.push_back(&mut self.buffer, event);
+        }
+
+        if is_end_stream {
+            if let Some(trailers) = stream.early_trailers.take() {
+                stream
+                    .pending_recv
+                    .push_back(&mut self.buffer, Event::Trailers(trailers));
+            }
+        }
+
         stream.notify_recv();
 
         Ok(())
@@ -783,7 +872,19 @@ impl Recv {
                 self.flow.window_size(),
                 sz,
             );
-            return Err(Error::library_go_away(Reason::FLOW_CONTROL_ERROR));
+            return Err(Error::library_go_away_data(
+                Reason::FLOW_CONTROL_ERROR,
+                if self.is_server {
+                    String::new()
+                } else {
+                    format!(
+                        "delta_window_size is {} in DecreaseRecvWindowSize, which is larger than \
+                         the receive window size of {}",
+                        sz,
+                        self.flow.window_size()
+                    )
+                },
+            ));
         }
 
         // Update connection level flow control
@@ -902,7 +1003,9 @@ impl Recv {
         }
 
         // Notify the stream
-        stream.state.recv_reset(frame, stream.is_pending_send);
+        stream
+            .state
+            .recv_reset(frame, stream.is_pending_send, stream.response_status);
 
         stream.notify_send();
         stream.notify_recv();
@@ -987,7 +1090,10 @@ impl Recv {
 
     /// Add a locally reset stream to queue to be eventually reaped.
     pub fn enqueue_reset_expiration(&mut self, stream: &mut store::Ptr, counts: &mut Counts) {
-        if !stream.state.is_local_error() || stream.is_pending_reset_expiration() {
+        if !stream.state.is_local_error()
+            || stream.is_pending_reset_expiration()
+            || stream.is_pending_open
+        {
             return;
         }
 
@@ -1013,11 +1119,11 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        if let Some(stream_id) = self.refused {
+        if let Some((stream_id, reason)) = self.refused {
             ready!(dst.poll_ready(cx))?;
 
             // Create the RST_STREAM frame
-            let frame = frame::Reset::new(stream_id, Reason::REFUSED_STREAM);
+            let frame = frame::Reset::new(stream_id, reason);
 
             // Buffer the frame
             dst.buffer(frame.into()).expect("invalid RST_STREAM frame");
@@ -1150,11 +1256,20 @@ impl Recv {
                 None => return Poll::Ready(Ok(())),
             };
 
-            counts.transition(stream, |_, stream| {
+            counts.transition(stream, |counts, stream| {
                 tracing::trace!("pending_window_updates -- pop; stream={:?}", stream.id);
                 debug_assert!(!stream.is_pending_window_update);
 
-                if !stream.state.is_recv_streaming() {
+                // Chrome updates the window of a stream until it is closed.
+                //
+                // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_stream.cc>
+                let is_updated = if counts.peer().is_server() {
+                    stream.state.is_recv_streaming()
+                } else {
+                    stream.is_active()
+                };
+
+                if !is_updated {
                     // No need to send window updates on the stream if the stream is
                     // no longer receiving data.
                     //

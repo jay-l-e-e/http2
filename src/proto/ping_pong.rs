@@ -96,6 +96,15 @@ impl PingPong {
         });
     }
 
+    /// Chrome does not compare the payload of an ACK.
+    ///
+    /// <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_session.cc>
+    pub(crate) fn recv_pong(&self) -> bool {
+        self.user_pings
+            .as_ref()
+            .map_or(false, UserPingsRx::receive_pong)
+    }
+
     /// Process a ping
     pub(crate) fn recv_ping(&mut self, ping: Ping) -> ReceivedPing {
         // The caller should always check that `send_pongs` returns ready before

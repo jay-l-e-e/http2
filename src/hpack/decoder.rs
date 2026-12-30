@@ -20,6 +20,17 @@ pub struct Decoder {
     last_max_update: usize,
     table: Table,
     buffer: BytesMut,
+    is_client: bool,
+    max_string_size: usize,
+    size_updates_left: usize,
+    part: Part,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Part {
+    Index,
+    Name,
+    Value,
 }
 
 /// Represents all errors that can be encountered while performing the decoding
@@ -34,7 +45,9 @@ pub enum DecoderError {
     InvalidStatusCode,
     InvalidPseudoheader,
     InvalidMaxDynamicSize,
+    UnexpectedMaxDynamicSize,
     IntegerOverflow,
+    StringTooLong,
     NeedMore(NeedMore),
 }
 
@@ -159,6 +172,33 @@ impl Decoder {
             last_max_update: size,
             table: Table::new(size),
             buffer: BytesMut::with_capacity(4096),
+            is_client: false,
+            max_string_size: usize::MAX,
+            size_updates_left: usize::MAX,
+            part: Part::Index,
+        }
+    }
+
+    pub fn set_client(&mut self) {
+        self.is_client = true;
+    }
+
+    pub fn is_client(&self) -> bool {
+        self.is_client
+    }
+
+    pub fn part(&self) -> Part {
+        self.part
+    }
+
+    /// Chrome refuses a string longer than the header list may be, and more
+    /// than two size updates in a header block.
+    ///
+    /// <https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/http2/hpack/decoder/hpack_decoder_state.cc>
+    pub fn start_block(&mut self, max_header_list_size: usize) {
+        if self.is_client {
+            self.max_string_size = max_header_list_size;
+            self.size_updates_left = 2;
         }
     }
 
@@ -198,7 +238,15 @@ impl Decoder {
             // At this point we are always at the beginning of the next block
             // within the HPACK data. The type of the block can always be
             // determined from the first byte.
-            match Representation::load(ty)? {
+            let representation = Representation::load(ty)?;
+
+            self.part = Part::Index;
+
+            if self.is_client && !matches!(representation, SizeUpdate) {
+                self.size_updates_left = 0;
+            }
+
+            match representation {
                 Indexed => {
                     tracing::trace!(rem = src.remaining(), kind = %"Indexed");
                     can_resize = false;
@@ -244,12 +292,13 @@ impl Decoder {
                 }
                 SizeUpdate => {
                     tracing::trace!(rem = src.remaining(), kind = %"SizeUpdate");
-                    if !can_resize {
-                        return Err(DecoderError::InvalidMaxDynamicSize);
+                    if !can_resize || self.size_updates_left == 0 {
+                        return Err(DecoderError::UnexpectedMaxDynamicSize);
                     }
 
                     // Handle the dynamic table size update
                     self.process_size_update(src)?;
+                    self.size_updates_left -= 1;
                     consume(src);
                 }
             }
@@ -294,18 +343,28 @@ impl Decoder {
         // First, read the header name
         if table_idx == 0 {
             let old_pos = buf.position();
+            self.part = Part::Name;
             let name_marker = self.try_decode_string(buf)?;
+            self.part = Part::Value;
             let value_marker = self.try_decode_string(buf)?;
             buf.set_position(old_pos);
             // Read the name as a literal
             let name = name_marker.consume(buf);
             let value = value_marker.consume(buf);
-            Header::new(name, value)
+            Ok(Header::new(name.clone(), value.clone())
+                .unwrap_or(Header::Malformed { name, value }))
         } else {
+            self.part = Part::Name;
             let e = self.table.get(table_idx)?;
+            self.part = Part::Value;
             let value = self.decode_string(buf)?;
 
-            e.name().into_entry(value)
+            Ok(e.name()
+                .into_entry(value.clone())
+                .unwrap_or_else(|_| Header::Malformed {
+                    name: Bytes::copy_from_slice(e.name().as_slice()),
+                    value,
+                }))
         }
     }
 
@@ -324,6 +383,10 @@ impl Decoder {
 
         // Decode the string length using 7 bit prefix
         let len = decode_int(buf, 7)?;
+
+        if len > self.max_string_size {
+            return Err(DecoderError::StringTooLong);
+        }
 
         if len > buf.remaining() {
             tracing::trace!(len, remaining = buf.remaining(), "decode_string underflow",);

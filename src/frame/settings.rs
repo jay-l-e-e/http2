@@ -264,7 +264,7 @@ pub const DEFAULT_INITIAL_WINDOW_SIZE: u32 = 65_535;
 pub const DEFAULT_MAX_FRAME_SIZE: FrameSize = 16_384;
 
 /// INITIAL_WINDOW_SIZE upper bound
-pub const MAX_INITIAL_WINDOW_SIZE: usize = (1 << 31) - 1;
+pub const MAX_INITIAL_WINDOW_SIZE: u32 = (1 << 31) - 1;
 
 /// MAX_FRAME_SIZE upper bound
 pub const MAX_MAX_FRAME_SIZE: FrameSize = (1 << 24) - 1;
@@ -346,6 +346,50 @@ impl Settings {
         self.no_rfc7540_priorities = Some(enable as u32);
     }
 
+    pub(crate) fn enable_connect_protocol(&self) -> Option<u32> {
+        self.enable_connect_protocol
+    }
+
+    pub(crate) fn no_rfc7540_priorities(&self) -> Option<u32> {
+        self.no_rfc7540_priorities
+    }
+
+    fn has_valid_initial_window_size(&self) -> bool {
+        self.initial_window_size
+            .map_or(true, |size| size <= MAX_INITIAL_WINDOW_SIZE)
+    }
+
+    fn has_valid_max_frame_size(&self) -> bool {
+        self.max_frame_size.map_or(true, |size| {
+            (DEFAULT_MAX_FRAME_SIZE..=MAX_MAX_FRAME_SIZE).contains(&size)
+        })
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.has_valid_initial_window_size()
+            && self.has_valid_max_frame_size()
+            && [
+                self.enable_push,
+                self.enable_connect_protocol,
+                self.no_rfc7540_priorities,
+            ]
+            .iter()
+            .all(|value| value.unwrap_or(0) <= 1)
+    }
+
+    /// Chrome ignores these settings when they are out of their range.
+    ///
+    /// <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_session.cc>
+    pub(crate) fn drop_ignored_values(&mut self) {
+        if !self.has_valid_initial_window_size() {
+            self.initial_window_size = None;
+        }
+
+        if !self.has_valid_max_frame_size() {
+            self.max_frame_size = None;
+        }
+    }
+
     #[cfg(feature = "unstable")]
     pub fn set_experimental_settings(&mut self, experimental_settings: ExperimentalSettings) {
         self.experimental_settings = Some(experimental_settings)
@@ -390,52 +434,27 @@ impl Settings {
                     SettingId::HeaderTableSize => {
                         settings.header_table_size = Some(setting.value);
                     }
-                    SettingId::EnablePush => match setting.value {
-                        0 | 1 => {
-                            settings.enable_push = Some(setting.value);
-                        }
-                        _ => {
-                            return Err(Error::InvalidSettingValue);
-                        }
-                    },
+                    SettingId::EnablePush => {
+                        settings.enable_push = Some(setting.value);
+                    }
                     SettingId::MaxConcurrentStreams => {
                         settings.max_concurrent_streams = Some(setting.value);
                     }
                     SettingId::InitialWindowSize => {
-                        if setting.value as usize > MAX_INITIAL_WINDOW_SIZE {
-                            return Err(Error::InvalidSettingValue);
-                        } else {
-                            settings.initial_window_size = Some(setting.value);
-                        }
+                        settings.initial_window_size = Some(setting.value);
                     }
                     SettingId::MaxFrameSize => {
-                        if DEFAULT_MAX_FRAME_SIZE <= setting.value
-                            && setting.value <= MAX_MAX_FRAME_SIZE
-                        {
-                            settings.max_frame_size = Some(setting.value);
-                        } else {
-                            return Err(Error::InvalidSettingValue);
-                        }
+                        settings.max_frame_size = Some(setting.value);
                     }
                     SettingId::MaxHeaderListSize => {
                         settings.max_header_list_size = Some(setting.value);
                     }
-                    SettingId::EnableConnectProtocol => match setting.value {
-                        0 | 1 => {
-                            settings.enable_connect_protocol = Some(setting.value);
-                        }
-                        _ => {
-                            return Err(Error::InvalidSettingValue);
-                        }
-                    },
-                    SettingId::NoRfc7540Priorities => match setting.value {
-                        0 | 1 => {
-                            settings.no_rfc7540_priorities = Some(setting.value);
-                        }
-                        _ => {
-                            return Err(Error::InvalidSettingValue);
-                        }
-                    },
+                    SettingId::EnableConnectProtocol => {
+                        settings.enable_connect_protocol = Some(setting.value);
+                    }
+                    SettingId::NoRfc7540Priorities => {
+                        settings.no_rfc7540_priorities = Some(setting.value);
+                    }
                     SettingId::Unknown(_) => {
                         // ignore unknown settings
                     }

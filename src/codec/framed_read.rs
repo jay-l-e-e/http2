@@ -1,4 +1,5 @@
-use crate::frame::{self, Frame, Kind, Reason};
+use super::framer_error::{self, FramerError};
+use crate::frame::{self, Frame, Kind, Reason, StreamId};
 use crate::frame::{
     DEFAULT_MAX_FRAME_SIZE, DEFAULT_SETTINGS_HEADER_TABLE_SIZE, MAX_MAX_FRAME_SIZE,
 };
@@ -34,6 +35,10 @@ pub struct FramedRead<T> {
     max_continuation_frames: usize,
 
     partial: Option<Partial>,
+
+    last_sent_stream_id: StreamId,
+
+    pending_error: Option<FramerError>,
 }
 
 /// Partially loaded headers frame
@@ -46,6 +51,8 @@ struct Partial {
     buf: BytesMut,
 
     continuation_frames_count: usize,
+
+    next_decoding_length: usize,
 }
 
 #[derive(Debug)]
@@ -65,7 +72,32 @@ impl<T> FramedRead<T> {
             max_header_list_size,
             max_continuation_frames,
             partial: None,
+            last_sent_stream_id: StreamId::ZERO,
+            pending_error: None,
         }
+    }
+
+    pub fn set_client(&mut self) {
+        self.hpack.set_client();
+    }
+
+    pub fn record_sent_stream_id(&mut self, id: StreamId) {
+        self.last_sent_stream_id = self.last_sent_stream_id.max(id);
+    }
+
+    fn check_frame(&self, bytes: &[u8]) -> Result<(), FramerError> {
+        if !self.hpack.is_client() {
+            return Ok(());
+        }
+
+        framer_error::check_frame(
+            bytes,
+            self.max_frame_size(),
+            self.partial
+                .as_ref()
+                .map(|partial| partial.frame.stream_id()),
+            self.last_sent_stream_id,
+        )
     }
 
     pub fn get_ref(&self) -> &T {
@@ -151,13 +183,6 @@ fn decode_frame(
             // Parse the header frame w/o parsing the payload
             let (mut frame, mut payload) = match frame::$frame::load($head, $bytes) {
                 Ok(res) => res,
-                Err(frame::Error::InvalidDependencyId) => {
-                    proto_err!(stream: "invalid HEADERS dependency ID");
-                    // A stream cannot depend on itself. An endpoint MUST
-                    // treat this as a stream error (Section 5.4.2) of type
-                    // `PROTOCOL_ERROR`.
-                    return Err(Error::library_reset($head.stream_id(), Reason::PROTOCOL_ERROR));
-                },
                 Err(_e) => {
                     proto_err!(conn: "failed to load frame; err={:?}", _e);
                     return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
@@ -166,10 +191,22 @@ fn decode_frame(
 
             let is_end_headers = frame.is_end_headers();
 
+            hpack.start_block(max_header_list_size);
+
             // Load the HPACK encoded headers
             match frame.load_hpack(&mut payload, max_header_list_size, hpack) {
                 Ok(_) => {},
-                Err(frame::Error::Hpack(hpack::DecoderError::NeedMore(_))) if !is_end_headers => {},
+                Err(frame::Error::InvalidDependencyId) => {
+                    proto_err!(stream: "invalid HEADERS dependency ID");
+                    // A stream cannot depend on itself. An endpoint MUST
+                    // treat this as a stream error (Section 5.4.2) of type
+                    // `PROTOCOL_ERROR`.
+                    return Err(Error::library_reset($head.stream_id(), Reason::PROTOCOL_ERROR));
+                },
+                Err(
+                    frame::Error::Hpack(hpack::DecoderError::NeedMore(_))
+                    | frame::Error::MalformedMessage,
+                ) if !is_end_headers => {},
                 Err(frame::Error::MalformedMessage) => {
                     let id = $head.stream_id();
                     proto_err!(stream: "malformed header block; stream={:?}", id);
@@ -182,9 +219,9 @@ fn decode_frame(
                         "header_list_way_too_large",
                     ));
                 },
-                Err(_e) => {
-                    proto_err!(conn: "failed HPACK decoding; err={:?}", _e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+                Err(err) => {
+                    proto_err!(conn: "failed HPACK decoding; err={:?}", err);
+                    return Err(convert_hpack_error(hpack, err));
                 }
             }
 
@@ -195,6 +232,7 @@ fn decode_frame(
                 // Defer returning the frame
                 *partial_inout = Some(Partial {
                     frame: Continuable::$frame(frame),
+                    next_decoding_length: 2 * payload.len(),
                     buf: payload,
                     continuation_frames_count: 0,
                 });
@@ -270,6 +308,7 @@ fn decode_frame(
 
             match frame::Priority::load(head, &bytes[frame::HEADER_LEN..]) {
                 Ok(frame) => frame.into(),
+                Err(frame::Error::InvalidDependencyId) if hpack.is_client() => return Ok(None),
                 Err(frame::Error::InvalidDependencyId) => {
                     // A stream cannot depend on itself. An endpoint MUST
                     // treat this as a stream error (Section 5.4.2) of type
@@ -302,7 +341,7 @@ fn decode_frame(
             }
 
             // Check for CONTINUATION flood
-            if is_end_headers {
+            if is_end_headers || hpack.is_client() {
                 partial.continuation_frames_count = 0;
             } else {
                 let cnt = partial.continuation_frames_count + 1;
@@ -321,7 +360,7 @@ fn decode_frame(
             if partial.buf.is_empty() {
                 partial.buf = bytes.split_off(frame::HEADER_LEN);
             } else {
-                if partial.frame.is_over_size() {
+                if partial.frame.is_over_size() && !hpack.is_client() {
                     // If there was left over bytes previously, they may be
                     // needed to continue decoding, even though we will
                     // be ignoring this frame. This is done to keep the HPACK
@@ -343,12 +382,28 @@ fn decode_frame(
                 partial.buf.extend_from_slice(&bytes[frame::HEADER_LEN..]);
             }
 
+            // Chrome takes any number of CONTINUATION frames. Decoding a string
+            // that is still incomplete again for each of them would take
+            // quadratic time.
+            //
+            // <https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/http2/core/http2_frame_decoder_adapter.cc>
+            if hpack.is_client()
+                && !is_end_headers
+                && partial.buf.len() < partial.next_decoding_length
+            {
+                *partial_inout = Some(partial);
+                return Ok(None);
+            }
+
             match partial
                 .frame
                 .load_hpack(&mut partial.buf, max_header_list_size, hpack)
             {
                 Ok(_) => {}
-                Err(frame::Error::Hpack(hpack::DecoderError::NeedMore(_))) if !is_end_headers => {}
+                Err(
+                    frame::Error::Hpack(hpack::DecoderError::NeedMore(_))
+                    | frame::Error::MalformedMessage,
+                ) if !is_end_headers => {}
                 Err(frame::Error::MalformedMessage) => {
                     let id = head.stream_id();
                     proto_err!(stream: "malformed CONTINUATION frame; stream={:?}", id);
@@ -361,15 +416,16 @@ fn decode_frame(
                         "header_list_way_too_large",
                     ));
                 }
-                Err(_e) => {
-                    proto_err!(conn: "failed HPACK decoding; err={:?}", _e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+                Err(err) => {
+                    proto_err!(conn: "failed HPACK decoding; err={:?}", err);
+                    return Err(convert_hpack_error(hpack, err));
                 }
             }
 
             if is_end_headers {
                 partial.frame.into()
             } else {
+                partial.next_decoding_length = 2 * partial.buf.len();
                 *partial_inout = Some(partial);
                 return Ok(None);
             }
@@ -400,11 +456,41 @@ where
         let _span = tracing::trace_span!("FramedRead::poll_next");
         loop {
             tracing::trace!("poll");
-            let bytes = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
+
+            if let Some(error) = self.pending_error.take() {
+                return Poll::Ready(Some(Err(error.into())));
+            }
+
+            let mut bytes = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
                 Some(Ok(bytes)) => bytes,
-                Some(Err(e)) => return Poll::Ready(Some(Err(map_err(e)))),
+                Some(Err(e)) => {
+                    let error = map_err(e);
+
+                    if let Error::GoAway(..) = error {
+                        let bytes = self.inner.read_buffer();
+
+                        if bytes.len() >= frame::HEADER_LEN {
+                            self.check_frame(bytes)?;
+                        }
+                    }
+
+                    return Poll::Ready(Some(Err(error)));
+                }
                 None => return Poll::Ready(None),
             };
+
+            self.check_frame(&bytes)?;
+
+            // Chrome acknowledges and applies the settings before it finds the
+            // last one incomplete.
+            //
+            // <https://quiche.googlesource.com/quiche/+/ac027f3065b8dcdf268386040785a5dc759f79a9/quiche/http2/decoder/payload_decoders/settings_payload_decoder.cc>
+            let excess = (bytes.len() - frame::HEADER_LEN) % 6;
+
+            if self.hpack.is_client() && bytes[3] == Kind::Settings as u8 && excess != 0 {
+                bytes.truncate(bytes.len() - excess);
+                self.pending_error = Some(framer_error::INVALID_CONTROL_FRAME_SIZE);
+            }
 
             tracing::trace!(read.bytes = bytes.len());
             let Self {
@@ -425,6 +511,15 @@ where
                 return Poll::Ready(Some(Ok(frame)));
             }
         }
+    }
+}
+
+fn convert_hpack_error(hpack: &hpack::Decoder, err: frame::Error) -> Error {
+    match err {
+        frame::Error::Hpack(err) if hpack.is_client() => {
+            framer_error::describe_hpack_error(err, hpack.part()).into()
+        }
+        _ => Error::library_go_away(Reason::PROTOCOL_ERROR),
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::codec::UserError;
+use crate::codec::{UserError, INVALID_CONTROL_FRAME};
 use crate::frame::{Priorities, PseudoOrder, Reason, StreamDependency, StreamId};
 use crate::{client, server, tracing};
 
@@ -151,7 +151,7 @@ where
     P: Peer,
     B: Buf,
 {
-    pub fn new(codec: Codec<T, Prioritized<B>>, config: Config) -> Connection<T, P, B> {
+    pub fn new(mut codec: Codec<T, Prioritized<B>>, config: Config) -> Connection<T, P, B> {
         fn streams_config(config: &Config) -> streams::Config {
             streams::Config {
                 initial_max_send_streams: config.initial_max_send_streams,
@@ -176,7 +176,18 @@ where
                 priorities: config.priorities.clone(),
             }
         }
-        let streams = Streams::new(streams_config(&config));
+        let mut streams = Streams::new(streams_config(&config));
+        let settings = Settings::new(config.settings);
+
+        // Chrome applies its settings without waiting for their ACK.
+        //
+        // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_session.cc>
+        if !P::r#dyn().is_server() {
+            codec.set_client();
+            let _res = settings.apply_local_settings(&mut codec, &mut streams);
+            debug_assert!(_res.is_ok());
+        }
+
         #[cfg(feature = "tracing")]
         let span = ::tracing::debug_span!(parent: None, "Connection", peer = %P::NAME);
         #[cfg(feature = "tracing")]
@@ -188,7 +199,7 @@ where
                 error: None,
                 go_away: GoAway::new(),
                 ping_pong: PingPong::new(),
-                settings: Settings::new(config.settings),
+                settings,
                 streams,
                 alternative_service_handler: config.alternative_service_handler,
                 #[cfg(feature = "tracing")]
@@ -632,6 +643,16 @@ where
                 self.streams.recv_go_away(&frame)?;
                 *self.error = Some(frame);
             }
+            Some(Ping(frame)) if frame.is_ack() && !self.streams.is_server() => {
+                tracing::trace!(?frame, "recv PING ACK");
+
+                if !self.ping_pong.recv_pong() {
+                    return Err(Error::library_go_away_data(
+                        Reason::PROTOCOL_ERROR,
+                        "Unexpected PING ACK.",
+                    ));
+                }
+            }
             Some(Ping(frame)) => {
                 tracing::trace!(?frame, "recv PING");
                 let status = self.ping_pong.recv_ping(frame);
@@ -659,7 +680,10 @@ where
 
                     handler
                         .handle(&frame, is_stream_active)
-                        .map_err(Error::library_go_away)?;
+                        .map_err(|reason| match reason {
+                            Reason::PROTOCOL_ERROR => INVALID_CONTROL_FRAME.into(),
+                            _ => Error::library_go_away(reason),
+                        })?;
                 }
             }
             None => {

@@ -253,10 +253,6 @@ where
         end_of_stream: bool,
         pending: Option<&OpaqueStreamRef>,
     ) -> Result<(StreamRef<B>, bool), SendError> {
-        use http::Method;
-
-        use super::stream::ContentLength;
-
         let protocol = request.extensions_mut().remove::<Protocol>();
         let stream_dependency = request.extensions_mut().remove::<StreamDependency>();
 
@@ -296,15 +292,11 @@ where
 
         let stream_id = me.actions.send.open()?;
 
-        let mut stream = Stream::new(
+        let stream = Stream::new(
             stream_id,
             me.actions.send.init_window_sz(),
             me.actions.recv.init_window_sz(),
         );
-
-        if *request.method() == Method::HEAD {
-            stream.content_length = ContentLength::Head;
-        }
 
         // Priorities frame check before sending the request.
         if let Some(priorities) = &me.priorities {
@@ -392,9 +384,9 @@ impl<B> DynStreams<'_, B> {
     pub fn check_stream_active(&mut self, id: StreamId) -> bool {
         let mut me = self.inner.lock();
 
-        me.store.find_mut(&id).map_or(false, |stream| {
-            !stream.is_pending_open && !stream.state.is_closed()
-        })
+        me.store
+            .find_mut(&id)
+            .map_or(false, |stream| stream.is_active())
     }
 
     pub fn is_server(&self) -> bool {
@@ -404,7 +396,7 @@ impl<B> DynStreams<'_, B> {
     pub fn recv_headers(&mut self, frame: frame::Headers) -> Result<(), Error> {
         let mut me = self.inner.lock();
 
-        me.recv_headers(self.peer, self.send_buffer, frame)
+        me.recv_headers(self.send_buffer, frame)
     }
 
     pub fn recv_data(&mut self, frame: frame::Data) -> Result<(), Error> {
@@ -481,13 +473,25 @@ impl Inner {
         }))
     }
 
+    fn is_ignored_by_client(&mut self, id: StreamId) -> bool {
+        !self.counts.peer().is_server()
+            && !self
+                .store
+                .find_mut(&id)
+                .map_or(false, |stream| stream.is_active())
+    }
+
     fn recv_headers<B>(
         &mut self,
-        peer: peer::Dyn,
         send_buffer: &SendBuffer<B>,
         frame: frame::Headers,
     ) -> Result<(), Error> {
         let id = frame.stream_id();
+
+        if self.is_ignored_by_client(id) {
+            tracing::debug!("recv_headers for inactive stream={:?}, ignoring", id);
+            return Ok(());
+        }
 
         // The GOAWAY process has begun. All streams with a greater ID than
         // specified as part of GOAWAY should be ignored.
@@ -503,23 +507,6 @@ impl Inner {
         let key = match self.store.find_entry(id) {
             Entry::Occupied(e) => e.key(),
             Entry::Vacant(e) => {
-                // Client: it's possible to send a request, and then send
-                // a RST_STREAM while the response HEADERS were in transit.
-                //
-                // Server: we can't reset a stream before having received
-                // the request headers, so don't allow.
-                if !peer.is_server() {
-                    // This may be response headers for a stream we've already
-                    // forgotten about...
-                    if self.actions.may_have_forgotten_stream(peer, id) {
-                        tracing::debug!(
-                            "recv_headers for old stream={:?}, sending STREAM_CLOSED",
-                            id,
-                        );
-                        return Err(Error::library_reset(id, Reason::STREAM_CLOSED));
-                    }
-                }
-
                 match self
                     .actions
                     .recv
@@ -590,7 +577,7 @@ impl Inner {
                     Err(RecvHeaderBlockError::State(err)) => Err(err),
                 }
             } else {
-                if !frame.is_end_stream() {
+                if !frame.is_end_stream() && counts.peer().is_server() {
                     // Receiving trailers that don't set EOS is a "malformed"
                     // message. Malformed messages are a stream error.
                     proto_err!(stream: "recv_headers: trailers frame was not EOS; stream={:?}", stream.id);
@@ -611,6 +598,13 @@ impl Inner {
         frame: frame::Data,
     ) -> Result<(), Error> {
         let id = frame.stream_id();
+
+        if self.is_ignored_by_client(id) {
+            tracing::debug!("recv_data for inactive stream={:?}, ignoring", id);
+
+            let sz = frame.flow_controlled_len() as WindowSize;
+            return self.actions.recv.ignore_data(sz);
+        }
 
         let stream = match self.store.find_mut(&id) {
             Some(stream) => stream,
@@ -634,7 +628,7 @@ impl Inner {
                 }
 
                 if self.actions.may_have_forgotten_stream(peer, id) {
-                    tracing::debug!("recv_data for old stream={:?}, sending STREAM_CLOSED", id,);
+                    tracing::debug!("recv_data for old stream={:?}", id);
 
                     let sz = frame.flow_controlled_len();
                     // This should have been enforced at the codec::FramedRead layer, so
@@ -681,6 +675,11 @@ impl Inner {
         if id.is_zero() {
             proto_err!(conn: "recv_reset: invalid stream ID 0");
             return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+        }
+
+        if self.is_ignored_by_client(id) {
+            tracing::debug!("recv_reset for inactive stream={:?}, ignoring", id);
+            return Ok(());
         }
 
         // The GOAWAY process has begun. All streams with a greater ID than
@@ -730,15 +729,50 @@ impl Inner {
         frame: frame::WindowUpdate,
     ) -> Result<(), Error> {
         let id = frame.stream_id();
+        let increment = frame.size_increment();
+        let is_server = self.counts.peer().is_server();
+
+        if increment == 0 && (is_server || id.is_zero()) {
+            proto_err!(conn: "recv_window_update: increment is zero; stream={:?}", id);
+            return Err(Error::library_go_away_data(
+                Reason::PROTOCOL_ERROR,
+                if is_server {
+                    ""
+                } else {
+                    "Received WINDOW_UPDATE with an invalid delta_window_size 0"
+                },
+            ));
+        }
+
+        if !id.is_zero() && self.is_ignored_by_client(id) {
+            tracing::debug!("recv_window_update for inactive stream={:?}, ignoring", id);
+            return Ok(());
+        }
 
         let mut send_buffer = send_buffer.inner.lock();
         let send_buffer = &mut *send_buffer;
 
         if id.is_zero() {
+            let window = self.actions.send.connection_window_size();
+
             self.actions
                 .send
                 .recv_connection_window_update(frame, &mut self.store, &mut self.counts)
-                .map_err(Error::library_go_away)?;
+                .map_err(|reason| {
+                    if is_server {
+                        return Error::library_go_away(reason);
+                    }
+
+                    // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_session.cc>
+                    Error::library_go_away_data(
+                        Reason::PROTOCOL_ERROR,
+                        format!(
+                            "Received WINDOW_UPDATE [delta: {}] for session overflows \
+                             session_send_window_size_ [current: {}]",
+                            increment, window
+                        ),
+                    )
+                })?;
         } else {
             // The remote may send window updates for streams that the local now
             // considers closed. It's ok...
@@ -808,13 +842,21 @@ impl Inner {
 
         let last_stream_id = frame.last_stream_id();
 
-        actions.send.recv_go_away(last_stream_id)?;
+        let peer = counts.peer();
+
+        actions
+            .send
+            .recv_go_away(last_stream_id, peer.is_server())?;
 
         let err = Error::remote_go_away(frame.debug_data().clone(), frame.reason());
 
-        let peer = counts.peer();
+        // Chrome gives up every request that still waits, whatever its id.
+        //
+        // <https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.104/net/spdy/spdy_session.cc>
         self.store.for_each(|stream| {
-            if stream.id > last_stream_id && peer.is_local_init(stream.id) {
+            let is_given_up = stream.id > last_stream_id || !stream.is_opened && !peer.is_server();
+
+            if is_given_up && peer.is_local_init(stream.id) {
                 counts.transition(stream, |counts, stream| {
                     actions.recv.handle_error(&err, &mut *stream);
                     actions.send.handle_error(send_buffer, stream, counts);
@@ -834,6 +876,12 @@ impl Inner {
     ) -> Result<(), Error> {
         let id = frame.stream_id();
         let promised_id = frame.promised_id();
+
+        if !self.counts.peer().is_server() {
+            self.actions.recv.ensure_can_reserve().map_err(|_| {
+                Error::library_go_away_data(Reason::PROTOCOL_ERROR, "PUSH_PROMISE received")
+            })?;
+        }
 
         // First, ensure that the initiating stream is still in a valid state.
         let parent_key = match self.store.find_mut(&id) {
@@ -1008,6 +1056,11 @@ impl Inner {
         id: StreamId,
         reason: Reason,
     ) -> Result<(), crate::proto::error::GoAway> {
+        if self.is_ignored_by_client(id) {
+            self.actions.recv.refuse(id, reason);
+            return Ok(());
+        }
+
         let key = match self.store.find_entry(id) {
             Entry::Occupied(e) => e.key(),
             Entry::Vacant(e) => {

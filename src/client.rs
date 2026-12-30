@@ -319,9 +319,7 @@ pub struct Builder {
     /// Initial maximum number of locally initiated (send) streams.
     /// After receiving a SETTINGS frame from the remote peer,
     /// the connection will overwrite this value with the
-    /// MAX_CONCURRENT_STREAMS specified in the frame.
-    /// If no value is advertised by the remote peer in the initial SETTINGS
-    /// frame, it will be set to usize::MAX.
+    /// MAX_CONCURRENT_STREAMS specified in the frame, but with 256 at most.
     initial_max_send_streams: usize,
 
     /// Initial target window size for new connections.
@@ -676,7 +674,7 @@ impl Builder {
             reset_stream_max: proto::DEFAULT_RESET_STREAM_MAX,
             pending_accept_reset_stream_max: proto::DEFAULT_REMOTE_RESET_STREAM_MAX,
             initial_target_connection_window_size: None,
-            initial_max_send_streams: usize::MAX,
+            initial_max_send_streams: proto::DEFAULT_INITIAL_MAX_SEND_STREAMS,
             settings: Default::default(),
             stream_id: 1.into(),
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
@@ -884,9 +882,9 @@ impl Builder {
     ///
     /// The initial settings will be overwritten by the remote peer when
     /// the SETTINGS frame is received. The new value will be set to the
-    /// `max_concurrent_streams()` from the frame. If no value is advertised in
-    /// the initial SETTINGS frame from the remote peer as part of
-    /// [HTTP/2 Connection Preface], `usize::MAX` will be set.
+    /// `max_concurrent_streams()` from the frame, but to 256 at most. If no
+    /// value is advertised in the initial SETTINGS frame from the remote peer
+    /// as part of [HTTP/2 Connection Preface], the initial value stays.
     ///
     /// This setting prevents the caller from exceeding this number of
     /// streams that are counted towards the concurrency limit.
@@ -896,7 +894,7 @@ impl Builder {
     ///
     /// See [Section 5.1.2] in the HTTP/2 spec for more details.
     ///
-    /// The default value is `usize::MAX`.
+    /// The default value is 100.
     ///
     /// [HTTP/2 Connection Preface]: https://httpwg.org/specs/rfc9113.html#preface
     /// [Section 5.1.2]: https://httpwg.org/specs/rfc9113.html#rfc.section.5.1.2
